@@ -234,10 +234,11 @@ fn phpunit_passed(text: &str) -> Option<u32> {
     let total = c.get(1)?.as_str().parse::<u32>().ok()?;
     let mut passed = total;
     for field in c.get(2)?.as_str().split(',') {
-        if let Some((kind, count)) = field.trim().split_once(':') {
-            if matches!(kind.trim(), "Failures" | "Errors" | "Skipped" | "Incomplete" | "Risky") {
-                passed = passed.saturating_sub(count.trim().trim_end_matches('.').parse::<u32>().ok()?);
-            }
+        let Some((kind, count)) = field.trim().split_once(':') else {
+            continue;
+        };
+        if matches!(kind.trim(), "Failures" | "Errors" | "Skipped" | "Incomplete" | "Risky") {
+            passed = passed.saturating_sub(count.trim().trim_end_matches('.').parse::<u32>().ok()?);
         }
     }
     Some(passed)
