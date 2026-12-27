@@ -210,6 +210,7 @@ fn passed(text: &str) -> Option<u32> {
     static UNITTEST: OnceLock<Regex> = OnceLock::new();
     static BROKEN: OnceLock<Regex> = OnceLock::new();
     number(r"(?m)^test result: .*?\b(\d+) passed;", text, &CARGO)
+        .or_else(|| rspec_passed(text))
         .or_else(|| number(r"(?m)^\s*Tests:?\s+.*?\b(\d+) passed", text, &JEST))
         .or_else(|| number(r"(?m)^(?:#|ℹ) pass (\d+)", text, &NODE))
         .or_else(|| number(r"(?m)^=*\s*(?:\d+ \w+, )*(\d+) passed\b.* in [\d.]+s", text, &PYTEST))
@@ -217,6 +218,18 @@ fn passed(text: &str) -> Option<u32> {
             let ran = number(r"(?m)^Ran (\d+) tests? in", text, &UNITTEST)?;
             Some(ran - number(r"(?:failures|errors|skipped)=(\d+)", text, &BROKEN).unwrap_or(0).min(ran))
         })
+}
+
+fn rspec_passed(text: &str) -> Option<u32> {
+    static SUMMARY: OnceLock<Regex> = OnceLock::new();
+    let re = SUMMARY.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?\s*$").unwrap()
+    });
+    let c = re.captures(text)?;
+    let total = c.get(1)?.as_str().parse::<u32>().ok()?;
+    let failed = c.get(2)?.as_str().parse::<u32>().ok()?;
+    let pending = c.get(3).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+    Some(total.saturating_sub(failed).saturating_sub(pending))
 }
 
 fn failed(text: &str) -> Vec<String> {
@@ -230,6 +243,7 @@ fn failed(text: &str) -> Vec<String> {
             r"|(?P<quiet>\S+) --- FAILED",
             r"|\s*● (?P<jest>\S.* › .+)",
             r"|\s*FAIL\s+(?P<vitest>\S+ > .+?)",
+            r"|\s*rspec \S+:\d+\s+# (?P<rspec>.+)",
             r"|\s*not ok \d+ - (?P<tap>.+?)(?: # .*)?)\s*$"
         ))
         .expect("built-in pattern")
@@ -411,6 +425,7 @@ mod tests {
                 vec!["src/a.test.ts > login > sends mail"],
             ),
             ("node", "not ok 2 - adds\n# pass 3\n# fail 1\n", Some(3), vec!["adds"]),
+            ("rspec", "rspec ./spec/cart_spec.rb:12 # Cart adds an item\n\n5 examples, 1 failure, 1 pending\n", Some(3), vec!["Cart adds an item"]),
             ("other", "BUILD FAILED\nmake: *** [test] Error 1\n", None, vec![]),
         ] {
             let c = read(false, text);
