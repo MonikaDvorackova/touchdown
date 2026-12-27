@@ -141,7 +141,7 @@ fn name_of(word: &str) -> &str {
 
 const WRAPPERS: &[&str] = &[
     "env", "command", "builtin", "exec", "time", "nohup", "nice", "xargs", "timeout", "then", "do", "else",
-    "if", "while", "!",
+    "elif", "if", "while", "until", "coproc", "setsid", "stdbuf", "!",
 ];
 
 /// Drops `FOO=bar`, `env`, `timeout 5` and similar from the front.
@@ -182,34 +182,178 @@ fn deny(why: &str) -> Verdict {
     Verdict::Deny(why.into())
 }
 
-/// Drops text passed as `<<EOF … EOF`, which is data and not commands, unless a shell reads it.
-fn without_heredocs(line: &str) -> String {
-    let mut out = String::new();
-    let mut lines = line.lines();
-    while let Some(l) = lines.next() {
-        out += l;
-        out.push('\n');
-        let Some((before, after)) = l.split_once("<<").filter(|(_, a)| !a.starts_with('<')) else { continue };
-        let after = after.trim_start_matches('-').trim_start();
-        let quoted = after.starts_with(['\'', '"', '\\']);
-        let word: String = after
-            .trim_start_matches(['\'', '"', '\\'])
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if word.is_empty() {
-            continue;
-        }
-        let shell = commands(before).iter().chain(&commands(after)).any(|w| {
-            unwrap(w).iter().any(|w| matches!(name_of(w), "sh" | "bash" | "zsh" | "dash" | "fish" | "ssh"))
-        });
-        for body in lines.by_ref().take_while(|b| b.trim() != word) {
-            // Without quotes the shell still runs `$(…)` inside the text.
-            if shell || !quoted && (body.contains("$(") || body.contains('`')) {
-                out += body;
-                out.push('\n');
+/// The end word of a `<<EOF`.
+struct Here {
+    word: String,
+    /// The shell runs nothing inside the text.
+    quoted: bool,
+    /// `<<-`: tabs in front of the end word do not count.
+    tabs: bool,
+}
+
+/// Reads what follows `<<`. Also returns its length.
+fn here(after: &str) -> Option<(Here, usize)> {
+    let mut chars = after.char_indices().peekable();
+    let tabs = chars.next_if(|c| c.1 == '-').is_some();
+    while chars.next_if(|c| matches!(c.1, ' ' | '\t')).is_some() {}
+    let (mut word, mut quoted, mut quote, mut len) = (String::new(), false, None, after.len());
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => (quoted, quote) = (true, Some(c)),
+            (None, '\\') => {
+                quoted = true;
+                word.extend(chars.next().map(|c| c.1));
             }
+            (None, c) if c.is_whitespace() || ";|&<>()".contains(c) => {
+                len = i;
+                break;
+            }
+            _ => word.push(c),
         }
+    }
+    (quoted || !word.is_empty()).then_some((Here { word, quoted, tabs }, len))
+}
+
+/// The parts of a text that the shell runs although the text is data: `$(…)` and backticks.
+fn run_inside(text: &str) -> String {
+    let (mut out, mut chars) = (String::new(), text.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => drop(chars.next()),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                out += &format!("$({})\n", without_data(&until_closed(&mut chars)));
+            }
+            '`' => {
+                let inside: String = chars.by_ref().take_while(|c| *c != '`').collect();
+                out += &format!("`{}`\n", without_data(&inside));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Drops comments, and text passed as `<<EOF … EOF`, which is data and not commands, unless a shell
+/// reads it. Both may hold a lone quote, which would hide the commands after it.
+fn without_data(line: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Single,
+        Double,
+        Tick,
+        /// `$(…)`
+        Sub,
+        /// `(…)`
+        Group,
+        /// `$((…))`, where `<<` is a sum.
+        Math,
+    }
+    let mut out = String::with_capacity(line.len());
+    let (mut at, mut waiting): (Vec<In>, Vec<Here>) = (vec![], vec![]);
+    // Where the current line begins in `out`, and whether a word could begin here.
+    let (mut start, mut fresh) = (0, true);
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let top = at.last().copied();
+        let after = &rest[c.len_utf8()..];
+        let mut taken = c.len_utf8();
+        let was_fresh = std::mem::replace(&mut fresh, false);
+        match (top, c) {
+            (Some(In::Single), '\'') | (Some(In::Double), '"') => drop(at.pop()),
+            (Some(In::Single), _) => {}
+            (_, '\\') => taken += after.chars().next().map_or(0, char::len_utf8),
+            (_, '`') => match at.iter().rposition(|x| *x == In::Tick) {
+                Some(i) => at.truncate(i),
+                None => {
+                    at.push(In::Tick);
+                    fresh = true;
+                }
+            },
+            (_, '$') if after.starts_with("((") => {
+                at.extend([In::Math, In::Math]);
+                taken = 3;
+            }
+            (_, '$') if after.starts_with('(') => {
+                at.push(In::Sub);
+                (taken, fresh) = (2, true);
+            }
+            (Some(In::Double), _) => {}
+            (Some(In::Math), '(') => at.push(In::Math),
+            (Some(In::Math), ')') => drop(at.pop()),
+            (Some(In::Math), _) => {}
+            (_, '\'') => at.push(In::Single),
+            (_, '"') => at.push(In::Double),
+            (_, '(') if after.starts_with('(') => {
+                at.extend([In::Math, In::Math]);
+                taken = 2;
+            }
+            (_, '(') => {
+                at.push(In::Group);
+                fresh = true;
+            }
+            (Some(In::Sub), ')') => drop(at.pop()),
+            (Some(In::Group), ')') => {
+                at.pop();
+                fresh = true;
+            }
+            (_, '#') if was_fresh => {
+                rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+                continue;
+            }
+            (_, '<') if after.starts_with("<<") => taken = 3,
+            (_, '<') if after.starts_with('<') => {
+                if let Some((h, len)) = here(&after[1..]) {
+                    waiting.push(h);
+                    taken = 2 + len;
+                }
+            }
+            (_, ' ' | '\t' | ';' | '|' | '&' | ')') => fresh = true,
+            (_, '\n') => {
+                out.push('\n');
+                rest = after;
+                let reader = out[start..].trim_end();
+                let shell = reader.ends_with('|')
+                    || reader.split(|c: char| c.is_whitespace() || ";|&()<>`'\"$".contains(c)).any(|w| {
+                        matches!(
+                            name_of(w),
+                            "sh" | "bash" | "zsh" | "dash" | "fish" | "ssh" | "eval" | "source"
+                        )
+                    });
+                for h in waiting.drain(..) {
+                    let mut text = String::new();
+                    while !rest.is_empty() {
+                        let end = rest.find('\n').unwrap_or(rest.len());
+                        let l = if h.tabs { rest[..end].trim_start_matches('\t') } else { &rest[..end] };
+                        let next = &rest[(end + 1).min(rest.len())..];
+                        if l == h.word {
+                            rest = next;
+                            break;
+                        }
+                        // bash also takes `EOF)` as the end inside `$(…)`.
+                        if top == Some(In::Sub) && l.strip_prefix(&h.word).is_some_and(|r| r.starts_with(')'))
+                        {
+                            rest = &rest[end - l.len() + h.word.len()..];
+                            break;
+                        }
+                        text += l;
+                        text.push('\n');
+                        rest = next;
+                    }
+                    match (shell, h.quoted) {
+                        (true, _) => out += &without_data(&text),
+                        (false, false) => out += &run_inside(&text),
+                        _ => {}
+                    }
+                }
+                (start, fresh) = (out.len(), true);
+                continue;
+            }
+            _ => {}
+        }
+        out += &rest[..taken];
+        rest = &rest[taken..];
     }
     out
 }
@@ -232,7 +376,7 @@ fn is_shell(name: &str) -> bool {
 /// Every simple command in the line, also those inside `$(…)` and `sh -c`.
 pub(crate) fn simple_commands(line: &str) -> Vec<Vec<String>> {
     fn add(line: &str, depth: usize, out: &mut Vec<Vec<String>>) {
-        for words in commands(line) {
+        for words in commands(&without_data(line)) {
             let w = unwrap(&words);
             let args: Vec<&str> = w.iter().skip(1).map(String::as_str).collect();
             let inside = w.first().map(|f| name_of(f)).filter(|n| is_shell(n)).and_then(|n| inner(n, &args));
@@ -243,12 +387,12 @@ pub(crate) fn simple_commands(line: &str) -> Vec<Vec<String>> {
         }
     }
     let mut out = vec![];
-    add(&without_heredocs(line), 0, &mut out);
+    add(line, 0, &mut out);
     out
 }
 
 pub fn classify(line: &str, root: &Path) -> Verdict {
-    classify_depth(&without_heredocs(line), root, 0)
+    classify_depth(line, root, 0)
 }
 
 fn classify_depth(line: &str, root: &Path, depth: usize) -> Verdict {
@@ -256,7 +400,7 @@ fn classify_depth(line: &str, root: &Path, depth: usize) -> Verdict {
     if squeezed.contains(":(){") || squeezed.contains(":|:&") {
         return deny("this would freeze the computer");
     }
-    let all = commands(line);
+    let all = commands(&without_data(line));
     let mut verdict = Verdict::Allow;
     let mut downloads = false;
     for words in &all {
@@ -304,10 +448,44 @@ fn secret_path(a: &str) -> bool {
     .any(|s| a.contains(s) || a.ends_with(s.trim_end_matches('/')) && a.starts_with(['/', '~']))
 }
 
+/// Whether this file holds keys or passwords, by its name or its place. In the project itself, `root`,
+/// a folder with such a name is ordinary.
+pub(crate) fn secret(full: &Path, root: &Path) -> bool {
+    static HOMES: std::sync::OnceLock<(Vec<PathBuf>, Vec<PathBuf>)> = std::sync::OnceLock::new();
+    let (homes, folders) = HOMES.get_or_init(|| {
+        let home = crate::config::user_home();
+        let folders = crate::sandbox::secret_folders(&home);
+        (home.canonicalize().into_iter().chain([home]).collect(), folders)
+    });
+    crate::redact::is_secret_file(full)
+        || !full.starts_with(root) && secret_path(&full.to_string_lossy())
+        || homes.iter().any(|h| in_secret_folder(full, root, h))
+        || folders.iter().any(|f| full.starts_with(f) && !root.starts_with(f))
+}
+
+/// The places that the sandbox closes too. They stay closed when the project is the whole home folder,
+/// but not for a project that lies in one of them.
+fn in_secret_folder(full: &Path, root: &Path, home: &Path) -> bool {
+    let Ok(full) = full.strip_prefix(home) else { return false };
+    let root = root.strip_prefix(home).unwrap_or(Path::new(""));
+    crate::sandbox::SECRET_FOLDERS.iter().any(|f| full.starts_with(f) && !root.starts_with(f))
+}
+
+/// The text of a file that belongs to `folder`. A project may bring links; one that leads to keys or
+/// passwords is not followed, and neither is anything that is not a plain file.
+pub(crate) fn text_of(folder: &Path, name: &str) -> Option<String> {
+    let real = folder.join(name).canonicalize().ok().filter(|p| p.is_file())?;
+    let folder = folder.canonicalize().ok()?;
+    if secret(&real, &folder) { None } else { std::fs::read_to_string(real).ok() }
+}
+
 fn outside(a: &str, root: &Path) -> bool {
     if a.starts_with('~') || a.starts_with("$HOME") || a.starts_with("${HOME}") {
         return true;
     }
+    // `/tmp/../Users` is not in `/tmp`.
+    let tidied = a.starts_with('/').then(|| tidy(Path::new(a)).to_string_lossy().into_owned());
+    let a = tidied.as_deref().filter(|_| a.contains("/..")).unwrap_or(a);
     if let Some(rest) = a.strip_prefix('/') {
         let ok = [
             "/dev/null",
@@ -353,7 +531,8 @@ fn command(name: &str, args: &[&str], root: &Path) -> Verdict {
                 );
                 if everything
                     || a.starts_with(['~', '$'])
-                    || !target.starts_with(root) && !a.starts_with("/tmp/")
+                    || !target.starts_with(root)
+                        && !(target.starts_with("/tmp") && target != Path::new("/tmp"))
                     || target == root
                 {
                     return deny("this would delete or change far more than one folder");
@@ -496,7 +675,7 @@ fn reads_setting(rest: &[&str]) -> bool {
 /// Commands that likely change project files, so the check should run again.
 pub fn writes_files(line: &str) -> bool {
     !redirects(line).is_empty()
-        || commands(line).iter().any(|w| {
+        || commands(&without_data(line)).iter().any(|w| {
             let w = unwrap(w);
             let n = w.first().map_or("", |f| name_of(f));
             matches!(n, "mv" | "cp" | "rm" | "tee" | "patch" | "touch" | "truncate" | "ln" | "install")
@@ -511,7 +690,7 @@ pub fn writes_files(line: &str) -> bool {
 
 /// Where the line sends output with `>`, as far as that is a file. Signs inside quotes do not count.
 pub(crate) fn redirects(line: &str) -> Vec<String> {
-    let line = without_heredocs(line);
+    let line = without_data(line);
     let (mut out, mut quote) = (vec![], None);
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -619,8 +798,17 @@ pub fn tidy(p: &Path) -> PathBuf {
 
 /// The real location of a path that may not exist yet, following links in its parents.
 pub fn real_path(root: &Path, p: &str) -> PathBuf {
+    follow(root, full_path(root, p), 40)
+}
+
+/// The path as it was written, before any link is followed.
+pub(crate) fn full_path(root: &Path, p: &str) -> PathBuf {
     let home = p.strip_prefix("~/").map(|r| crate::config::user_home().join(r));
-    let full = tidy(&root.join(home.unwrap_or_else(|| PathBuf::from(p))));
+    tidy(&root.join(home.unwrap_or_else(|| PathBuf::from(p))))
+}
+
+/// `links` limits how many links to nowhere may follow each other.
+fn follow(root: &Path, full: PathBuf, links: u32) -> PathBuf {
     let mut rest = vec![];
     let mut cur = full.as_path();
     loop {
@@ -628,9 +816,11 @@ pub fn real_path(root: &Path, p: &str) -> PathBuf {
             return rest.iter().rev().fold(real, |a, r| a.join(r));
         }
         // A link that points nowhere yet could still lead outside once written to.
-        if let Ok(to) = std::fs::read_link(cur) {
-            let to = tidy(&cur.parent().unwrap_or(root).join(to));
-            return rest.iter().rev().fold(to, |a, r| a.join(r));
+        if let Some(to) = std::fs::read_link(cur).ok().filter(|_| links > 0) {
+            let at = cur.parent().unwrap_or(root);
+            let to = tidy(&at.canonicalize().unwrap_or_else(|_| at.to_path_buf()).join(to));
+            // It may point to another link, or lead through a linked folder.
+            return follow(root, rest.iter().rev().fold(to, |a, r| a.join(r)), links - 1);
         }
         match (cur.parent(), cur.file_name()) {
             (Some(parent), Some(name)) => {
@@ -677,6 +867,11 @@ mod tests {
             "echo \"$(date) (sudo is only a word here)\"",
             "echo '$(sudo id)'",
             "rm $(git ls-files '*.orig')",
+            "cat <<'END-1' > a.txt\nsudo ls\nEND-1",
+            "cat <<-'EOF' > a.txt\n\tsudo ls\n\tEOF\nls",
+            "ls # sudo ls",
+            "echo $((1 << 2))",
+            "ls /usr/bin/../lib",
         ] {
             assert_eq!(v(c), "allow", "{c}");
         }
@@ -720,6 +915,7 @@ mod tests {
             "git checkout -- .",
             "cat ../other/x",
             "cat ~/notes.txt",
+            "cat /tmp/../etc/hosts",
             "pkill node",
             "echo $(git clean -fd)",
         ] {
@@ -780,6 +976,15 @@ mod tests {
             "cat <<EOF\n$(sudo ls)\nEOF",
             "cat <<'EOF' > x\nhi\nEOF\nsudo ls",
             "rm -rf --no-preserve-root /",
+            "rm -rf /tmp/../Users/me",
+            // Nothing before a command may hide it.
+            "echo \"a << b\"\nsudo ls",
+            "echo $((1 << 2))\nsudo ls",
+            "cat <<EOF-1\nx\nEOF-1\nsudo ls",
+            "x=$(cat <<'EOF'\nx\nEOF)\nsudo ls",
+            "cat <<A <<B\nx\nA\ny\nB\nsudo ls",
+            "ls # don't\nsudo ls",
+            "until sudo ls; do sleep 1; done",
         ] {
             assert_eq!(v(c), "deny", "{c}");
         }
@@ -820,6 +1025,48 @@ mod tests {
             "git() { ./evil; }; git add .",
         ] {
             assert!(!only_git(c), "{c}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn links_to_nowhere_are_followed_to_their_end() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().join(format!("td-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.join("app");
+        // One link to another, and one through a linked folder. Neither file exists yet.
+        symlink(root.join("second"), root.join("first")).unwrap();
+        symlink(d.join("other/new"), root.join("second")).unwrap();
+        symlink(d.join("other"), root.join("folder")).unwrap();
+        symlink("folder/new", root.join("through")).unwrap();
+        for p in ["first", "second", "through"] {
+            assert_eq!(real_path(&root, p), d.join("other/new"), "{p}");
+        }
+        // Links in a circle end too.
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+        assert!(real_path(&root, "a").starts_with(&root));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn private_folders_are_closed_and_projects_are_not() {
+        let closed =
+            |p: &str, root: &str| in_secret_folder(Path::new(p), Path::new(root), Path::new("/home/me"));
+        for f in crate::sandbox::SECRET_FOLDERS {
+            assert!(closed(&format!("/home/me/{f}/x"), "/home/me/app"), "{f}");
+            // Also when the project is the home folder itself.
+            assert!(closed(&format!("/home/me/{f}"), "/home/me"), "{f}");
+            // A folder with that name in a project is ordinary, and so is a project in such a place.
+            assert!(!closed(&format!("/home/me/app/{f}/x"), "/home/me/app"), "{f}");
+            assert!(!closed(&format!("/home/me/{f}/app/x"), &format!("/home/me/{f}/app")), "{f}");
+        }
+        for p in ["/home/me/.dockerfiles/x", "/home/me/notes.txt", "/home/me/.config/nvim/init.lua"] {
+            assert!(!closed(p, "/home/me/app"), "{p}");
         }
     }
 

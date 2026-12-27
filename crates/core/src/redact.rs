@@ -39,6 +39,31 @@ pub fn secret_env(name: &str) -> bool {
         && n != "SSH_AUTH_SOCK"
 }
 
+/// Some keys hold signs that paths and addresses have too, so those count only in a value whose name
+/// already says that it is a secret.
+fn looks_secret(v: &str) -> bool {
+    looks_random(v)
+        || v.len() >= 20
+            && !v.contains(' ')
+            && !v.contains("://")
+            && !v.starts_with(['/', '~', '.'])
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().any(|c| c.is_ascii_lowercase())
+            && v.chars().any(|c| c.is_ascii_uppercase())
+}
+
+/// The value in a line of a `.env` file, with and without what may be a comment after it.
+fn values(v: &str) -> Vec<&str> {
+    let v = v.trim();
+    if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\''))
+        && let Some((inside, _)) = v[1..].split_once(q)
+    {
+        return vec![inside];
+    }
+    let short = v.split_once(" #").map(|x| x.0.trim_end());
+    [Some(v), short].into_iter().flatten().collect()
+}
+
 fn looks_random(v: &str) -> bool {
     v.len() >= 20
         && !v.contains([' ', '/', '.'])
@@ -51,7 +76,7 @@ impl Redactor {
         let mut r = Redactor::default();
         keys.into_iter().for_each(|k| r.add(k));
         for (name, value) in std::env::vars() {
-            if secret_env(&name) && looks_random(&value) {
+            if secret_env(&name) && looks_secret(&value) {
                 r.add(value);
             }
         }
@@ -62,11 +87,12 @@ impl Redactor {
                     let text = fs::read_to_string(e.path()).unwrap_or_default();
                     for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
                         let Some((k, v)) = line.split_once('=') else { continue };
-                        let v = v.trim().trim_matches(['"', '\'']);
-                        if (secret_name(k) && v.len() >= 8 && v.chars().any(|c| c.is_ascii_digit()))
-                            || looks_random(v)
-                        {
-                            r.add(v.to_string());
+                        for v in values(v) {
+                            if (secret_name(k) && v.len() >= 8 && v.chars().any(|c| c.is_ascii_digit()))
+                                || looks_random(v)
+                            {
+                                r.add(v.to_string());
+                            }
                         }
                     }
                 }
@@ -84,14 +110,25 @@ impl Redactor {
     }
 
     pub fn clean(&self, text: &str) -> String {
+        self.hide(text, false)
+    }
+
+    /// The same, but every line keeps its number, also after a key of many lines.
+    pub fn clean_lines(&self, text: &str) -> String {
+        self.hide(text, true)
+    }
+
+    fn hide(&self, text: &str, lines: bool) -> String {
         static SHAPES: OnceLock<Regex> = OnceLock::new();
         let shapes = SHAPES.get_or_init(|| {
             Regex::new(concat!(
-                r"(?-u:\b)(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|",
+                r"(?-u:\b)(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|A[KS]IA[0-9A-Z]{16}|",
                 r"xox[abprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|tf_[A-Za-z0-9]{24,}|",
                 r"npm_[A-Za-z0-9]{36}|gl(?:pat|ptt|dt|rt|cbt|soat)-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{30,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|",
                 r"whsec_[A-Za-z0-9+/]{24,}|pypi-[A-Za-z0-9_-]{50,}|SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{30,})|",
-                r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+                r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|",
+                // The end of a key whose start was cut off.
+                r"(?:[A-Za-z0-9+/=]{16,}\s+)+-----END [A-Z ]*PRIVATE KEY-----"
             ))
             .expect("built-in pattern")
         });
@@ -101,7 +138,11 @@ impl Redactor {
                 out = out.replace(k.as_str(), "[hidden secret]");
             }
         }
-        shapes.replace_all(&out, "[hidden secret]").into_owned()
+        let put = |c: &regex::Captures| {
+            let kept = if lines { c[0].matches('\n').count() } else { 0 };
+            format!("[hidden secret]{}", "\n".repeat(kept))
+        };
+        shapes.replace_all(&out, put).into_owned()
     }
 }
 
@@ -123,6 +164,7 @@ pub fn is_secret_file(path: &Path) -> bool {
                 | "id_ecdsa"
                 | "keys.toml"
                 | "mcp-tokens.json"
+                | "chatgpt.json"
         )
         || [".pem", ".p12", ".pfx", ".keystore"].iter().any(|e| name.ends_with(e))
 }
@@ -130,6 +172,22 @@ pub fn is_secret_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_the_values_of_secrets() {
+        for v in ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "eyJhbGciOi1.eyJzdWIiOiIx.c2lnbmF0dXJl"] {
+            assert!(looks_secret(v), "{v}");
+        }
+        for v in [
+            "/Users/me/Keys/dev1/service-key.json",
+            "https://Example.com/a1/b2/c3",
+            "~/Keys/dev1/service.pem",
+        ] {
+            assert!(!looks_secret(v), "{v}");
+        }
+        assert_eq!(values(" 'a #b1' # note"), ["a #b1"]);
+        assert_eq!(values("abcd1234efgh # note"), ["abcd1234efgh # note", "abcd1234efgh"]);
+    }
 
     #[test]
     fn hides_known_and_shaped_secrets_only() {
@@ -147,11 +205,20 @@ mod tests {
         ] {
             assert_eq!(r.clean(&format!("x {shape} y")), "x [hidden secret] y");
         }
+        for (name, value) in [
+            ("aws", "ASIAABCDEFGHIJKLMNOP"),
+            ("the end of a key", "MIIEvQIBADANBgkqhkiG9w0B\nAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----"),
+        ] {
+            assert_eq!(r.clean(&format!("x {value} y")), "x [hidden secret] y", "{name}");
+        }
+        let key = "a\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\nb";
+        assert_eq!(r.clean_lines(key).lines().count(), key.lines().count());
         for word in
             ["npm_config_cache", "hf_hub_download", "sk_test_helper", "global-variables-and-functions"]
         {
             assert_eq!(r.clean(word), word);
         }
+        assert!(is_secret_file(Path::new("x/chatgpt.json")));
         assert!(is_secret_file(Path::new("a/.env.local")) && !is_secret_file(Path::new(".env.example")));
     }
 }

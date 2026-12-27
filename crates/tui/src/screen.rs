@@ -243,6 +243,12 @@ impl<W: Write> Screen<W> {
         (self.frame, self.cursor) = (page, cursor);
     }
 
+    /// What the terminal shows now.
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> &[String] {
+        &self.frame
+    }
+
     // ---- marking text with the mouse --------------------------------------------------------
 
     pub fn mark_from(&mut self, at: Spot) {

@@ -21,6 +21,11 @@ struct Rules {
 
 const RULES: &[Rules] = &[
     Rules {
+        name: "Terraform",
+        extensions: &["tf"],
+        pattern: r#"^\s*(?:resource|data)\s+"[^"]+"\s+"([^"]+)"\s*\{|^\s*(?:module|variable|output)\s+"([^"]+)"\s*\{"#,
+    },
+    Rules {
         name: "Rust",
         extensions: &["rs"],
         pattern: r#"^\s*(?:#\[.*?\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:(?:unsafe|safe)\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|type|mod|union|macro_rules!|const|static)\s+(?:(?:mut|ref)\s+)?(?:r#)?([A-Za-z_]\w*)"#,
@@ -411,6 +416,22 @@ func main() {
 ";
         let want = ["First", "Second", "A", "B", "table", "plain", "Pair", "ID", "main"];
         assert_eq!(names("a.go", text), want);
+    }
+
+    #[test]
+    fn terraform_definitions() {
+        let text = r#"
+resource "aws_s3_bucket" "logs" {
+  bucket = var.name
+}
+data "aws_ami" "base" {}
+module "network" {}
+variable "region" {}
+output "bucket_name" {}
+# resource "ignored" "comment" {}
+locals { value = format("x") }
+"#;
+        assert_eq!(names("main.tf", text), ["logs", "base", "network", "region", "bucket_name"]);
     }
 
     #[test]

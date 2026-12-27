@@ -1,6 +1,6 @@
 //! Runs commands with the system's own sandbox: `sandbox-exec` on macOS, `bwrap` on Linux.
 
-use crate::config::user_home;
+use crate::config::{Home, user_home};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -23,7 +23,9 @@ pub struct Limits {
 const DOORS: &[&str] =
     &["/var/run/docker.sock", "/run/docker.sock", "/run/podman", "/run/containerd", "/run/user", "/run/dbus"];
 
-const SECRET_FOLDERS: &[&str] = &[
+/// Places in the home folder that hold keys, passwords or browser data. Closed in the sandbox and for the
+/// tools that open files.
+pub(crate) const SECRET_FOLDERS: &[&str] = &[
     ".ssh",
     ".aws",
     ".gnupg",
@@ -118,8 +120,15 @@ impl Limits {
                 protect.push(git);
             }
         }
-        Limits { write, protect, hide: vec![root.join(".brain/sessions")], read_only_these: None, network }
+        let mut hide = own_secrets(&Home::default_path());
+        hide.push(root.join(".brain/sessions"));
+        Limits { write, protect, hide, read_only_these: None, network }
     }
+}
+
+/// Our own files with keys. The settings folder can be somewhere else than usual.
+fn own_secrets(home: &Home) -> Vec<PathBuf> {
+    ["keys.toml", "mcp-tokens.json", "chatgpt.json"].iter().map(|f| home.path(f)).collect()
 }
 
 /// The git folder behind a worktree of a bare repository, which can have any name. It counts only if it
@@ -133,6 +142,21 @@ fn bare(link: &Path, own: &Path) -> Option<PathBuf> {
         && back == own.canonicalize().ok()?
         && link.canonicalize().ok()?.starts_with(git.join("worktrees")))
     .then_some(git)
+}
+
+/// Where the private folders really are, and the files that they link to. Many people keep their settings
+/// somewhere else and only link to them.
+pub(crate) fn secret_folders(home: &Path) -> Vec<PathBuf> {
+    let home = real(home);
+    let mut all: Vec<PathBuf> = SECRET_FOLDERS.iter().map(|f| real(&home.join(f))).collect();
+    for i in 0..all.len() {
+        let inside = std::fs::read_dir(&all[i]).into_iter().flatten().flatten();
+        let links = inside.filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()));
+        all.extend(links.filter_map(|e| e.path().canonicalize().ok()).filter(|p| p.is_file()));
+    }
+    // A link to the home folder or above would close everything.
+    all.retain(|p| !home.starts_with(p));
+    all
 }
 
 fn real(p: &Path) -> PathBuf {
@@ -177,7 +201,7 @@ fn mac_profile(l: &Limits) -> String {
         ok.extend(TOOLCHAINS.iter().map(|t| home.join(t)));
         s += &format!("(deny file-read-data {})\n(allow file-read-data {})\n", sub(&home), subs(&ok));
     }
-    let secret: Vec<_> = SECRET_FOLDERS.iter().map(|f| home.join(f)).chain(l.hide.iter().cloned()).collect();
+    let secret: Vec<_> = secret_folders(&home).into_iter().chain(l.hide.iter().cloned()).collect();
     s += &format!("(deny file-read-data file-write* {})\n", subs(&secret));
     s += "(deny file-read-data file-write* (regex #\"/\\.env(\\.[^/]*)?$\"))\n\
           (allow file-read-data (regex #\"/\\.env\\.(example|sample|template|dist)$\"))\n";
@@ -244,7 +268,7 @@ fn linux_args(l: &Limits) -> Vec<String> {
     // `/var/run` is often a link, and a mount through a link fails.
     let mut doors: Vec<PathBuf> = DOORS.iter().filter_map(|d| Path::new(d).canonicalize().ok()).collect();
     doors.dedup();
-    for p in SECRET_FOLDERS.iter().map(|f| home.join(f)).chain(l.hide.iter().cloned()).chain(doors) {
+    for p in secret_folders(&home).into_iter().chain(l.hide.iter().map(|p| real(p))).chain(doors) {
         hide(&mut a, &p);
     }
     // The project comes first in the list. Its parts may have `.env` files of their own.
@@ -275,6 +299,57 @@ fn linux_args(l: &Limits) -> Vec<String> {
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn our_own_keys_are_closed_in_any_folder() {
+        let home = Home(std::env::temp_dir().join(format!("td-own-{}", std::process::id())));
+        for name in ["keys.toml", "mcp-tokens.json", "chatgpt.json"] {
+            home.write_private(name, "needle").unwrap();
+            assert!(crate::redact::is_secret_file(&home.path(name)), "{name}");
+            if available() {
+                let mut limits = Limits::project(&std::env::temp_dir(), false, false);
+                limits.hide.extend(own_secrets(&home));
+                let argv = ["cat".to_string(), home.path(name).to_string_lossy().into_owned()];
+                let o = wrap(&argv, &limits).unwrap().output().unwrap();
+                assert!(!String::from_utf8_lossy(&o.stdout).contains("needle"), "{name}");
+            }
+        }
+        let limits = Limits::project(&std::env::temp_dir(), false, false);
+        assert!(own_secrets(&Home::default_path()).iter().all(|p| limits.hide.contains(p)));
+        std::fs::remove_dir_all(&home.0).unwrap();
+    }
+
+    #[test]
+    fn private_places_are_closed_where_links_lead() {
+        let home = std::env::temp_dir().join(format!("td-private-{}", std::process::id()));
+        for d in ["dot/azure", "dot/plain", ".docker", ".config"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let home = home.canonicalize().unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(home.join(to), home.join(at)).unwrap();
+        for f in ["dot/azure/token", "dot/login", "dot/plain/notes"] {
+            std::fs::write(home.join(f), "needle").unwrap();
+        }
+        link("dot/azure", ".azure");
+        link("dot/login", ".docker/config.json");
+        link("dot/plain", ".docker/more");
+        link("", ".config/gh");
+        let closed = secret_folders(&home);
+        assert!(closed.contains(&home.join("dot/azure")) && closed.contains(&home.join("dot/login")));
+        // Neither a whole folder behind a link in there, nor the home folder.
+        assert!(!closed.iter().any(|p| home.join("dot/plain").starts_with(p)), "{closed:?}");
+        if available() {
+            let mut limits = Limits::project(&home.join("dot"), false, false);
+            // As links, which is how some of them come.
+            limits.hide.extend([home.join(".azure"), home.join(".docker/config.json")]);
+            for (f, open) in [("dot/azure/token", false), ("dot/login", false), ("dot/plain/notes", true)] {
+                let argv = ["cat".to_string(), home.join(f).to_string_lossy().into_owned()];
+                let o = wrap(&argv, &limits).unwrap().output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&o.stdout).contains("needle"), open, "{f} {o:?}");
+            }
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     /// Runs only where such a service is up, or where the test may stand in for one (as root).
     #[test]

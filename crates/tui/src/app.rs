@@ -3062,6 +3062,60 @@ mod tests {
         }
     }
 
+    /// Every line must fit: the terminal does not wrap, so what is too long is lost or lands elsewhere.
+    fn fits_every_window(b: &mut Bed, what: &str) {
+        for cols in (1..60).chain([79, 80, 81, 100, 101, 110, 200]) {
+            for rows in [1, 2, 3, 4, 5, 7, 9, 11, 12, 15, 16, 24, 60] {
+                b.app.handle(Msg::Term(Term::Resize(cols, rows)));
+                b.app.draw();
+                b.app.screen.scroll(3);
+                b.app.draw();
+                let (wide, tall) = (cols.max(20) as usize, rows.max(3) as usize);
+                let frame = b.app.screen.shown();
+                assert_eq!(frame.len(), tall, "{what} at {cols}x{rows}");
+                for l in frame {
+                    assert!(width(l) <= wide, "{what} at {cols}x{rows}: {} columns in {l:?}", width(l));
+                }
+            }
+        }
+        b.app.handle(Msg::Term(Term::Resize(70, 30)));
+        b.app.draw();
+        b.see();
+    }
+
+    #[test]
+    fn everything_fits_in_narrow_windows() {
+        let odd = "日本語のテキストがとても長い文章です。 👩‍👩‍👧 e\u{301}\u{301} \u{200b} ".repeat(8);
+        let path = "a-very-long-folder-name/and-another-one/".repeat(4) + "x.txt";
+        let mut b = Bed::new(
+            "narrow",
+            vec![
+                Reply::Calls(
+                    format!("{odd}\n```\n{}\n```\n- **{odd}**", "x".repeat(300)),
+                    vec![("write_file".into(), json!({"path": path, "content": odd}))],
+                ),
+                Reply::text(&odd),
+            ],
+            Mode::Ask,
+        );
+        fits_every_window(&mut b, "start");
+        b.write("/");
+        fits_every_window(&mut b, "commands");
+        b.key(KeyCode::Esc);
+        b.app.input = Input::default();
+        b.write(&odd);
+        fits_every_window(&mut b, "typing");
+        b.key(KeyCode::Enter);
+        b.until(|a| !a.asking.is_empty());
+        fits_every_window(&mut b, "a question");
+        b.app.asking[0].since = Instant::now() - Duration::from_secs(5);
+        b.key(KeyCode::Char('y'));
+        b.until(|a| a.v.busy.is_none());
+        fits_every_window(&mut b, "a conversation");
+        b.app.pick_provider();
+        fits_every_window(&mut b, "a list");
+    }
+
     #[test]
     fn a_skill_can_be_used_the_moment_it_is_added() {
         let dir = Bed::folder("skill");

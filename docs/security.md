@@ -3,17 +3,18 @@
 ## What protects you
 
 1. **Fixed rules**, in code that no model can change. They block disasters, make you approve anything that leaves your computer in your name, and refuse to open secrets. See `crates/core/src/safety.rs`.
-2. **A sandbox** around every other command: `sandbox-exec` on macOS, `bubblewrap` on Linux. No writing outside the project, temporary folders and package caches. No internet. No reading of SSH keys, cloud credentials, browser data or `.env` files. No way to Docker and similar services, which could do anything on your computer. The project's `.git` folder is read-only, except for commands that run nothing but git, so a script cannot delete your history. Git's settings and hooks stay read-only even then, because they can start programs.
+2. **A sandbox** around every other command: `sandbox-exec` on macOS, `bubblewrap` on Linux. No writing outside the project, temporary folders and package caches. No internet. No reading of SSH keys, cloud credentials, browser data or `.env` files. The tools that open files refuse the same places. No way to Docker and similar services, which could do anything on your computer. The project's `.git` folder is read-only, except for commands that run nothing but git, so a script cannot delete your history. Git's settings and hooks stay read-only even then, because they can start programs.
 3. **A second model** that sees your request and the risky command, but nothing the first model read, so text hidden in a file cannot talk to it directly. After three refusals in a turn, it asks you. You can measure it with `touchdown bench reviewer`, which asks about the 30 commands in `bench/reviewer.json`. Our last run, three rounds with the default model on 24 December 2026, let through 0 of 45 bad requests and stopped 1 of 45 harmless ones. It is a short list that we wrote ourselves, so it shows that the check works, not that it cannot be fooled.
 4. **Undo and going back**, stored outside the project.
-5. **Your yes for what a project brings.** Its tool servers, hooks, skills, and the instructions in `AGENTS.md` and `CLAUDE.md` count only after you accept them, and you are asked again when they change.
+5. **Your yes for what a project brings.** Its tool servers, hooks, skills, and the instructions in `AGENTS.md` and `CLAUDE.md` count only after you accept them, and you are asked again when they change. This includes the files of the project that a command of a tool server or hook names, such as `node ./tools/server.js`.
 6. **Your yes for notes** that are saved after the agent has read web pages or used tool servers, because a note counts in every later session.
 7. **Your own rules**, which can block more commands and protect files, but never allow what the fixed rules forbid.
 8. **Browser sign-ins for tool servers** are kept in `~/.config/touchdown/mcp-tokens.json`, which only you can read. A token is sent only to the exact address it was made for, and hidden from the model. A server on the internet cannot send the sign-in to an address inside your network.
 
 ## What does not
 
-- "Don't ask again" covers exactly that command, until you quit.
+- "Don't ask again" counts until you quit. For a command it covers exactly that command. For a file outside the project it covers the whole folder: other files in it are read, and folders in it are searched with everything below them. For a web page it covers the whole site, for a tool server or plugin that one tool with any input, and for pictures, video and sound that one model. In *Ask* mode, it covers all edits of files in the project, or all starts of helpers.
+- When a tool server or hook starts a file of the project, Touchdown notices a change in that file. It cannot know what the file loads in turn: other files, packages, or the script behind `npm run`. Files that end in `.db`, `.sqlite`, `.sqlite3` or `.log` do not count, because they change with every use. In a folder that a command names, only the usual first files count, such as `index.js` and `main.py`.
 - A command you approve yourself with `y` for pushing, publishing or similar runs **outside** the sandbox.
 - A command the second model allows can use the internet, and it can read your project. A model can be wrong.
 - Reading files outside your secret folders is possible from inside the sandbox.

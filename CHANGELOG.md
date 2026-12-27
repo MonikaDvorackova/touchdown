@@ -4,11 +4,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 
 ## Unreleased
 
+- Terraform resources, data sources, modules, variables and outputs appear in the code map
+
+## 0.5.0 - 2026-12-27
+
+Safety. Please update: some of these holes are in every earlier version.
+
+- After this update, Touchdown asks once more for each project whose tool servers, hooks, skills or instructions you accepted. A change in a project file that a tool server or hook starts now asks again
+- Keys are no longer sent on when a server redirects
+- Secrets stay hidden when long text is cut, and search skips folders with keys
+- The file tools refuse the same private places as the sandbox, such as `~/.docker` and `~/.config/gh`
+- Links in a project can no longer lead the agent to your key files
+- Private folders and files that are links, as with many dotfiles setups, are closed too, for the file tools and in the sandbox
+- Comments and unusual text blocks can no longer hide a command from the safety rules
+- Saved conversations can be opened only by you, and plugins cannot read them. Older ones become private when you resume them
+- Helpers use only files of the project, and keep new secret files out of git
+- A `keys.toml` with a mistake in it is never written over
+- Release builds use exact versions of all GitHub actions
+
+New and faster:
+
 - `↑` brings back what you sent before, also in earlier conversations of the project
 - `Ctrl+R` searches in your earlier messages
 - `Ctrl+V` adds a screenshot from the clipboard, on macOS and Linux
 - A model that cannot see pictures gets the message without them, and you are told
-- New conversation files can be read only by you
+- Searching a large project is about three times faster, and finding a name about twice as fast
+- A search says which files were too large to look into, and reading a file says when a very long line was cut
+- A conversation that was cut off by a crash or a full disk opens again, and nothing said after that is lost
+- Adding a note never replaces a notes file that was saved in another text format
+- One broken character in a model's answer no longer makes Touchdown ask, and pay, again
 
 ## 0.4.2 - 2026-12-26
 
