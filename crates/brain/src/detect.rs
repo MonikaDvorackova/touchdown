@@ -23,6 +23,9 @@ pub fn check_command(root: &Path) -> Option<String> {
             return Some(format!("{tool} test"));
         }
     }
+    if let Some(command) = dart_tests(root) {
+        return Some(command.into());
+    }
     if let Some(python) = python(root) {
         return Some(python);
     }
@@ -200,6 +203,15 @@ fn files(
         e.file_type().is_some_and(|t| t.is_file()) && fits(&e.file_name().to_string_lossy(), e.path())
     })
     .map(|e| e.into_path())
+}
+
+fn dart_tests(root: &Path) -> Option<&'static str> {
+    let spec = fs::read_to_string(root.join("pubspec.yaml")).ok()?;
+    if !any_file(&root.join("test"), 8, |name, _| name.ends_with("_test.dart")) {
+        return None;
+    }
+    let flutter = spec.lines().any(|line| line.split('#').next().unwrap_or("").trim() == "sdk: flutter");
+    Some(if flutter { "flutter test" } else { "dart test" })
 }
 
 fn python(root: &Path) -> Option<String> {
