@@ -208,7 +208,8 @@ fn files(
 fn has_zig_test(root: &Path) -> bool {
     fs::read_to_string(root.join("build.zig")).is_ok_and(|text| {
         text.lines().any(|line| {
-            let code: String = line.split("//").next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+            let code: String =
+                line.split("//").next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
             code.contains(".step(\"test\",")
         })
     })
