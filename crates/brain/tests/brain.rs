@@ -215,6 +215,17 @@ fn notes_carry_a_date_and_the_brief_counts_what_it_drops() {
 }
 
 #[test]
+fn detects_sbt() {
+    let t = temp("sbt");
+    let p = t.join("p");
+    fs::write(p.join("build.sbt"), "name := \"example\"\n").unwrap();
+    assert_eq!(check_command(&p), None);
+    fs::create_dir_all(p.join("src/test/scala")).unwrap();
+    fs::write(p.join("src/test/scala/ExampleSpec.scala"), "class ExampleSpec {}").unwrap();
+    assert_eq!(check_command(&p).as_deref(), Some("sbt --batch test"));
+}
+
+#[test]
 fn detects_more_test_tools() {
     let t = temp("tools");
     // Each case: files that are not enough, then the one that is.
