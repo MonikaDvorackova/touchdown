@@ -391,3 +391,75 @@ fn every_service_gets_only_the_fields_it_knows() {
     let v = ask("chatgpt", Wire::Responses, "gpt");
     assert_eq!(v["reasoning"]["effort"], "low");
 }
+
+/// A server that sends exactly these bytes, one answer after the other.
+fn raw(answers: Vec<Vec<u8>>) -> (Provider, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", l.local_addr().unwrap());
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for (mut s, answer) in l.incoming().flatten().zip(answers) {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut line, mut len) = (String::new(), 0);
+            while r.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            r.read_exact(&mut vec![0; len]).unwrap();
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            let _ = s.write_all(head.as_bytes());
+            // In small pieces, so letters and lines are split anywhere.
+            answer.chunks(7).for_each(|c| drop(s.write_all(c).and_then(|_| s.flush())));
+        }
+    });
+    let key = Some(Secret::new("tf_test_key_1234567890"));
+    (Provider { base_url, ..Provider::tensorfactory(key) }, asked)
+}
+
+#[test]
+fn odd_bytes_in_a_stream_do_not_cost_the_answer() {
+    use std::sync::atomic::Ordering;
+    // Windows line ends, comments, a field without a space, unknown events, a broken letter.
+    let answer = b": waiting\r\n\r\nevent: message\r\ndata:{\"choices\":[{\"delta\":{\"content\":\"caf\xc3\xa9 \"}}]}\r\n\r\n\
+        data: not json\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\xffb\"}}]}\n\n\
+        data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (p, asked) = raw(vec![answer.to_vec(), answer.to_vec()]);
+    let (r, _) = ask(&p, &history());
+    assert_eq!(r.unwrap().text(), "caf\u{e9} a\u{fffd}b");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "asking again would be paid for again");
+}
+
+#[test]
+fn a_call_that_was_cut_off_never_runs() {
+    let half = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"shell","arguments":"{\"command\": \"rm -r build"}}]}}]}"#;
+    let whole = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (p, _) = raw(vec![[&half[..], b"\n\n"].concat(), whole.into()]);
+    let (r, seen) = ask(&p, &history());
+    let r = r.unwrap();
+    assert!(r.calls().is_empty() && r.text() == "ok");
+    assert!(seen.iter().any(|d| matches!(d, Delta::Retry { .. })));
+}
+
+#[test]
+fn an_endless_stream_from_a_tool_server_comes_to_an_end() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let _ = c.read(&mut [0; 4096]);
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+        let part = format!("data: {}\n", "x".repeat(1 << 20));
+        while c.write_all(part.as_bytes()).is_ok() {}
+    });
+    let limit = std::time::Duration::from_secs(60);
+    let none = &mut |_| {};
+    let a = rpc::post(&url, &[], &json!({}), limit, &Cancel::default(), &|_| true, none).unwrap();
+    assert!(a.message.is_none());
+}

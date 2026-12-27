@@ -15,7 +15,7 @@ pub use map::{FileInfo, Map};
 pub use symbols::{Definition, language};
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const NOTES_HEADER: &str =
@@ -101,7 +101,8 @@ impl Brain {
     }
 
     pub fn notes(&self) -> Vec<String> {
-        let text = fs::read_to_string(self.dir.join("notes.md")).unwrap_or_default();
+        let bytes = fs::read(self.dir.join("notes.md")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         text.lines().filter_map(|l| l.strip_prefix("- ")).map(|l| l.trim().to_string()).collect()
     }
 
@@ -115,13 +116,16 @@ impl Brain {
             return Ok(false);
         }
         let path = self.dir.join("notes.md");
-        let mut text = fs::read_to_string(&path).unwrap_or_else(|_| NOTES_HEADER.into());
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
+        // The user edits this file too, so what is there stays as it is, byte for byte.
+        let mut text = match fs::read(&path) {
+            Ok(b) if b.is_empty() || b.ends_with(b"\n") => String::new(),
+            Ok(_) => "\n".into(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => NOTES_HEADER.into(),
+            Err(e) => return Err(e),
+        };
         let date = if fact.len() == note.len() { format!(" ({})", today()) } else { String::new() };
         text += &format!("- {note}{date}\n");
-        fs::write(path, text)?;
+        fs::OpenOptions::new().append(true).create(true).open(path)?.write_all(text.as_bytes())?;
         Ok(true)
     }
 

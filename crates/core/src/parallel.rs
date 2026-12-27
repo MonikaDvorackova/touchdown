@@ -3,6 +3,7 @@
 
 use crate::agent::{Agent, Lead, Options, Outcome};
 use crate::git::{self, run as git};
+use crate::redact::is_secret_file;
 use crate::router::Router;
 use crate::text::one_line;
 use crate::ui::{Answer, Change, Event, Inbox, Member, Question, Ui};
@@ -79,7 +80,7 @@ impl Place {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{}{n}", crate::session::now(), std::process::id());
         let base = config::user_home().join(".cache/touchdown/parallel").join(&id);
-        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        config::private_folder(&base).map_err(|e| e.to_string())?;
         let known =
             git(root, &["config", "user.email"]).is_ok() && git(root, &["config", "user.name"]).is_ok();
         let me: &[&str] =
@@ -118,7 +119,7 @@ impl Place {
                 git::bytes(git::command(&self.root).env("GIT_INDEX_FILE", &index).args(self.me).args(args))?;
             Ok::<_, String>(String::from_utf8_lossy(&out).trim().to_string())
         };
-        let skip = not_shared();
+        let skip = not_shared(&self.root)?;
         run(&[&["add", "-A", "--", "."], &skip.iter().map(String::as_str).collect::<Vec<_>>()[..]].concat())?;
         let tree = run(&["write-tree"])?;
         let head = git(&self.root, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
@@ -155,14 +156,18 @@ impl Drop for Place {
     }
 }
 
-/// What never goes into a commit: secrets, and folders that are only linked.
-fn not_shared() -> Vec<String> {
+/// What never goes into a commit: secrets, and folders that are only linked. A file with a name for
+/// secrets that the user already keeps in git stays there.
+fn not_shared(dir: &Path) -> Result<Vec<String>> {
     let secrets = [":(exclude,glob)**/.env", ":(exclude,glob)**/.env.local"].map(String::from);
-    secrets.into_iter().chain(SHARED.iter().map(|s| format!(":(exclude){s}"))).collect()
+    let new = git(dir, &["ls-files", "-o", "--exclude-standard", "-z"])?;
+    let new = new.split('\0').filter(|p| is_secret_file(Path::new(p)));
+    let new = new.map(|p| format!(":(exclude,literal){p}"));
+    Ok(secrets.into_iter().chain(new).chain(SHARED.iter().map(|s| format!(":(exclude){s}"))).collect())
 }
 
 fn commit_all(place: &Place, dir: &Path, message: &str) -> Result<bool> {
-    let skip = not_shared();
+    let skip = not_shared(dir)?;
     git(
         dir,
         &[&["add", "-A", "--", "."], &skip.iter().map(String::as_str).collect::<Vec<_>>()[..]].concat(),

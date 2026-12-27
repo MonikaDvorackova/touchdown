@@ -215,6 +215,31 @@ fn notes_carry_a_date_and_the_brief_counts_what_it_drops() {
 }
 
 #[test]
+fn detects_haskell() {
+    let t = temp("haskell");
+    const SUITE: &str = "name: app\nTest-Suite unit\n";
+    type Case = (&'static [(&'static str, &'static str)], Option<&'static str>);
+    let cases: &[Case] = &[
+        (&[("stack.yaml", ""), ("app.cabal", "name: app\n")], None),
+        (&[("stack.yaml", ""), ("app.cabal", SUITE)], Some("stack test")),
+        (&[("stack.yaml", ""), ("package.yaml", "tests:\n  unit:\n")], Some("stack test")),
+        (&[("app.cabal", SUITE)], Some("cabal test all")),
+        (&[("cabal.project", ""), ("lib/lib.cabal", SUITE)], Some("cabal test all")),
+        (&[("app.cabal", "description:\n  no\n  test-suite yet\n")], None),
+        (&[("bindings/haskell/app.cabal", SUITE)], None),
+        (&[("Makefile", "test:\n"), ("app.cabal", SUITE)], Some("make test")),
+    ];
+    for (i, (files, want)) in cases.iter().enumerate() {
+        let p = t.join(format!("p{i}"));
+        for (f, text) in *files {
+            fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+            fs::write(p.join(f), text).unwrap();
+        }
+        assert_eq!(check_command(&p).as_deref(), *want, "{files:?}");
+    }
+}
+
+#[test]
 fn detects_more_test_tools() {
     let t = temp("tools");
     // Each case: files that are not enough, then the one that is.
@@ -291,4 +316,47 @@ fn falls_back_to_a_build() {
     fs::remove_file(p.join("Cargo.toml")).unwrap();
     fs::remove_file(p.join("go.mod")).unwrap();
     assert_eq!(check_command(&p).unwrap(), "bun run test");
+}
+
+#[test]
+fn a_note_never_costs_the_notes_that_are_there() {
+    let t = temp("latin");
+    let p = t.join("p");
+    let b = Brain::open(&p, &t.join("home")).unwrap();
+    // Saved by an editor that does not write UTF-8.
+    let mine = b"# Project notes\n\n- Caf\xe9 stays open\n- Use tabs";
+    fs::write(p.join(".brain/notes.md"), mine).unwrap();
+    assert_eq!(b.notes(), ["Caf\u{fffd} stays open", "Use tabs"]);
+    assert!(!b.remember("use tabs").unwrap());
+    assert!(b.remember("Ship on Friday").unwrap());
+    let now = fs::read(p.join(".brain/notes.md")).unwrap();
+    assert!(now.starts_with(mine), "{}", String::from_utf8_lossy(&now));
+    assert!(b.notes()[2].starts_with("Ship on Friday ("));
+}
+
+#[test]
+fn a_damaged_map_is_made_again() {
+    let t = temp("damaged");
+    let p = t.join("p");
+    fs::write(p.join("src/a.py"), "def parse_date(s): pass\r\n").unwrap();
+    fs::write(p.join("src/latin.py"), b"# caf\xe9\nparse_date(1)\n").unwrap();
+    fs::write(p.join("src/long.js"), format!("var x = \"{}\"; parse_date();", "a b ".repeat(200_000)))
+        .unwrap();
+    let open = || Brain::open(&p, &t.join("home")).unwrap();
+    open().refresh().unwrap();
+    for (name, bytes) in [
+        ("map.json", &b"{\"version\":2,\"files\":{\"src/a.py\":"[..]),
+        ("map.json", b"\xff\xfe\0"),
+        ("map.json", b""),
+        ("words.bin", b""),
+        ("words.bin", b"\x03\0\0\0\xff\xff\xff\xff"),
+    ] {
+        fs::write(p.join(".brain").join(name), bytes).unwrap();
+        let mut b = open();
+        assert_eq!(b.refresh().unwrap().updated, 3, "{name} {bytes:?}");
+        let found = b.find("parse_date");
+        assert!(found.contains("Defined:\nsrc/a.py:1: def"), "{found}");
+        assert!(found.contains("src/latin.py:2") && found.contains("src/long.js:1"), "{found}");
+        assert_eq!(open().refresh().unwrap().updated, 0, "saved whole again");
+    }
 }

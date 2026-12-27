@@ -17,6 +17,17 @@ pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
+/// Creates a folder that only the user can open, or closes one that is there.
+pub(crate) fn private_folder(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
 impl Home {
     pub fn default_path() -> Home {
         let dir = std::env::var_os("TOUCHDOWN_HOME").map(PathBuf::from);
@@ -28,13 +39,7 @@ impl Home {
     }
 
     pub fn create(&self) -> Result<()> {
-        fs::create_dir_all(&self.0).map_err(|e| format!("could not create {}: {e}", self.0.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
-        }
-        Ok(())
+        private_folder(&self.0).map_err(|e| format!("could not create {}: {e}", self.0.display()))
     }
 
     /// Writes a file only the user can read, all at once.
@@ -90,7 +95,17 @@ impl Home {
     }
 
     pub fn save_key(&self, provider: &str, key: Option<&Secret>) -> Result<()> {
-        let mut keys = self.keys();
+        // Never written over when they cannot be read: that would lose every key in it.
+        let path = self.path("keys.toml");
+        let mut keys: BTreeMap<String, String> = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            text => text.ok().and_then(|t| toml::from_str(&t).ok()).ok_or_else(|| {
+                format!(
+                    "{} cannot be read, so nothing was changed and your keys are still in it. Correct the file or move it away, then try again.",
+                    path.display()
+                )
+            })?,
+        };
         match key {
             Some(k) => keys.insert(provider.into(), k.expose().into()),
             None => keys.remove(provider),

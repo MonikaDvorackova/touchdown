@@ -16,6 +16,9 @@ const OFF: &[&str] = &[
     "commit.gpgSign=false",
     "tag.gpgSign=false",
     "gpg.program=false",
+    "gpg.x509.program=false",
+    "gpg.ssh.program=false",
+    "gpg.ssh.defaultKeyCommand=",
     "diff.external=",
     // Looking inside a submodule starts git there, with that folder's settings.
     "diff.ignoreSubmodules=dirty",
@@ -86,4 +89,46 @@ pub fn check_settings(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_does_not_choose_the_program_for_signatures() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("td-sign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let program = d.join("sign");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}/ran'\nexit 1\n", d.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(&d, &["init", "-q"]).unwrap();
+        let program = program.to_string_lossy();
+        for (format, key) in [
+            ("openpgp", "gpg.openpgp.program"),
+            ("x509", "gpg.x509.program"),
+            ("ssh", "gpg.ssh.program"),
+            ("ssh", "gpg.ssh.defaultKeyCommand"),
+        ] {
+            run(&d, &["config", "gpg.format", format]).unwrap();
+            run(&d, &["config", key, &program]).unwrap();
+            let mut sign = command(&d);
+            // Without the settings of whoever runs this test.
+            sign.env("GIT_CONFIG_GLOBAL", "/dev/null").args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+            ]);
+            if key.ends_with("program") {
+                sign.args(["-c", "user.signingKey=key::x"]);
+            }
+            sign.args(["commit", "-S", "--allow-empty", "-m", "x"]);
+            assert!(bytes(&mut sign).is_err(), "{key}");
+            assert!(!d.join("ran").exists(), "{key}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }
