@@ -16,10 +16,12 @@ use crate::skills::Skill;
 use crate::text::{middle_cut, one_line, some};
 use crate::ui::{Answer, Change, Event, Question, Ui};
 use crate::{Result, fetch, mcp, parallel, plugins, prompt, shell};
+use ignore::{DirEntry, WalkState};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -155,6 +157,23 @@ fn out(text: impl Into<String>, summary: impl Into<String>) -> Result<Out> {
 /// Text for people, which cannot break a build.
 pub fn is_prose(p: &Path) -> bool {
     p.extension().is_some_and(|e| e == "md" || e == "txt")
+}
+
+/// Whether `search` looks into a file that is not closed. `Some(false)` is text that is too long, `None` anything else.
+fn searchable(e: &DirEntry) -> Option<bool> {
+    let m = e.metadata().ok().filter(|m| m.is_file())?;
+    if m.len() < 2 << 20 {
+        return Some(true);
+    }
+    let mut start = vec![];
+    fs::File::open(e.path()).ok()?.take(1024).read_to_end(&mut start).ok()?;
+    (!start.contains(&0)).then_some(false)
+}
+
+/// The content of a file, unless it is not text.
+fn read_text(path: &Path) -> Option<String> {
+    let b = fs::read(path).ok().filter(|b| !b[..b.len().min(1024)].contains(&0))?;
+    Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn hash(b: &[u8]) -> u64 {
@@ -568,7 +587,8 @@ impl Tools {
         };
         let clean = |s: &str| self.redactor.clean(s);
         let diff = o.diff.into_iter().map(|d| DiffLine { text: clean(&d.text), ..d }).collect();
-        let text = clean(&middle_cut(&o.text, MAX_OUTPUT * 2));
+        // Hidden first: half a secret at the cut would not be known as one.
+        let text = middle_cut(&clean(&o.text), MAX_OUTPUT * 2);
         self.ui.event(Event::ToolEnd {
             id,
             title,
@@ -610,7 +630,7 @@ impl Tools {
             Ok(o) => o.text.as_str(),
             Err(e) => e,
         };
-        input["tool_result"] = self.redactor.clean(&middle_cut(text, MAX_OUTPUT)).into();
+        input["tool_result"] = middle_cut(&self.redactor.clean(text), MAX_OUTPUT).into();
         let said = self.hooks.run("PostToolUse", input, &self.cancel);
         self.hook_failures(said.failed);
         said.context.trim().to_string()
@@ -675,7 +695,7 @@ impl Tools {
                 brain.refresh().map_err(|e| e.to_string())?;
                 let text = brain.find(text_arg(a, "name")?);
                 let n = text.lines().filter(|l| l.contains(':') && !l.ends_with(':')).count();
-                out(middle_cut(&text, MAX_OUTPUT), format!("{n} places"))
+                out(middle_cut(&self.redactor.clean(&text), MAX_OUTPUT), format!("{n} places"))
             }
             "remember" => {
                 let note = self.redactor.clean(text_arg(a, "note")?);
@@ -846,27 +866,45 @@ impl Tools {
         review(&self.router, &self.redactor, &self.cancel, &request, action, why)
     }
 
+    /// Whether this file holds secrets and is never opened. In the folder of a skill only its name counts.
+    pub(crate) fn closed(&self, full: &Path) -> bool {
+        let skill = self.skills.read().unwrap().iter().any(|s| full.starts_with(&s.folder));
+        if skill { is_secret_file(full) } else { safety::secret(full, &self.root) }
+    }
+
     /// Checks a path before use. Returns its real location.
     fn path(&self, p: &str, write: bool) -> Result<PathBuf> {
         let full = real_path(&self.root, p);
-        if is_secret_file(Path::new(p)) || is_secret_file(&full) {
+        // A private file may be a link to another place.
+        if is_secret_file(Path::new(p))
+            || self.closed(&full)
+            || self.closed(&safety::full_path(&self.root, p))
+        {
             return Err(format!(
                 "{p} may hold secrets, so it is never opened. Ask the user to change it, or work from an example file."
             ));
         }
+        // Reading a pipe or a device could wait forever.
+        if fs::metadata(&full).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+            return Err(format!("{p} is neither a file nor a folder"));
+        }
         let inside = full.starts_with(&self.root);
         if write {
             let rel = full.strip_prefix(&self.root).unwrap_or(&full);
-            if inside && (rel.starts_with(".git") || rel.starts_with(".brain")) {
+            // On a Mac `.GIT` is the same folder as `.git`.
+            let is = |c: std::path::Component, name: &str| c.as_os_str().eq_ignore_ascii_case(name);
+            let top = |name: &str| rel.components().next().is_some_and(|c| is(c, name));
+            let git = rel.components().any(|c| is(c, ".git"));
+            if inside && (git || top(".brain")) {
                 return Err(format!(
                     "{p} is managed by {} and must not be edited",
-                    if rel.starts_with(".git") { "git" } else { "Touchdown" }
+                    if git { "git" } else { "Touchdown" }
                 ));
             }
             if self.protected.has(&full) {
                 return Err(format!("{p} is protected by the user's rules and must stay as it is"));
             }
-            if !inside || rel == Path::new(".mcp.json") || rel.starts_with(".touchdown") {
+            if !inside || top(".mcp.json") || top(".touchdown") {
                 if self.mode() == Mode::Plan {
                     return Err("Plan mode is on: nothing may be changed.".into());
                 }
@@ -878,12 +916,6 @@ impl Tools {
                 )?;
             }
         } else if !inside && !self.skills.read().unwrap().iter().any(|s| full.starts_with(&s.folder)) {
-            if matches!(
-                safety::classify(&format!("cat {}", crate::text::quote(&full.to_string_lossy())), &self.root),
-                Verdict::Deny(_)
-            ) {
-                return Err(format!("{p} may hold secrets, so it is never opened"));
-            }
             let dir = full.parent().unwrap_or(&full).display().to_string();
             self.judge(
                 &format!("read {}", full.display()),
@@ -920,18 +952,23 @@ impl Tools {
             return Err(format!("{p} is a binary file of {} bytes", bytes.len()));
         }
         self.seen.lock().unwrap().insert(full.clone(), hash(&bytes));
-        let text = String::from_utf8_lossy(&bytes);
+        // Hidden before any line is left out: a part of a key would not be known as one.
+        let text = self.redactor.clean_lines(&String::from_utf8_lossy(&bytes));
         let total = text.lines().count();
         let first = number(a, "offset").unwrap_or(1).max(1) as usize;
         let limit = number(a, "limit").unwrap_or(2000).max(1) as usize;
         let mut s = String::new();
         let mut last = first - 1;
         for (i, line) in text.lines().enumerate().skip(first - 1).take(limit) {
-            let line = if line.len() > 2000 { crate::text::head(line, 2000) } else { line };
-            if s.len() + line.len() > MAX_OUTPUT * 2 - 200 {
+            let part = crate::text::head(line, 2000);
+            if s.len() + part.len() > MAX_OUTPUT * 2 - 200 {
                 break;
             }
-            s += &format!("{}\t{line}\n", i + 1);
+            s += &format!("{}\t{part}", i + 1);
+            if part.len() < line.len() {
+                s += &format!(" … (line cut, {} characters in all)", line.chars().count());
+            }
+            s.push('\n');
             last = i + 1;
         }
         if total == 0 {
@@ -1098,7 +1135,7 @@ impl Tools {
         if list.is_empty() { String::new() } else { format!(" Tests that use it: {}", list.join(", ")) }
     }
 
-    fn walk(&self, a: &Value) -> Result<ignore::Walk> {
+    fn walk(&self, a: &Value) -> Result<ignore::WalkBuilder> {
         let dir = match a["path"].as_str().filter(|p| !p.is_empty()) {
             Some(p) => self.path(p, false)?,
             None => self.root.clone(),
@@ -1115,7 +1152,7 @@ impl Tools {
             o.add(g).map_err(|e| format!("glob: {e}"))?;
             w.overrides(o.build().map_err(|e| format!("glob: {e}"))?);
         }
-        Ok(w.build())
+        Ok(w)
     }
 
     fn shown(&self, p: &Path) -> String {
@@ -1129,46 +1166,68 @@ impl Tools {
             .build()
             .or_else(|_| RegexBuilder::new(&regex::escape(pattern)).build())
             .map_err(|e| e.to_string())?;
-        let (mut s, mut hits, mut files) = (String::new(), 0, 0);
-        for e in self.walk(a)?.flatten() {
-            if self.cancel.is_stopped() {
-                return Err("Stopped by the user.".into());
-            }
-            let small = e.metadata().is_ok_and(|m| m.is_file() && m.len() < 2 << 20);
-            if !small || is_secret_file(e.path()) {
-                continue;
-            }
-            let Ok(b) = fs::read(e.path()) else { continue };
-            if b[..b.len().min(1024)].contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&b);
-            let before = hits;
-            for (i, line) in text.lines().enumerate().filter(|(_, l)| re.is_match(l)) {
-                hits += 1;
-                if hits <= 200 && hits - before <= 40 {
-                    s += &format!(
-                        "{}:{}: {}\n",
-                        self.shown(e.path()),
-                        i + 1,
-                        crate::text::head(line.trim_end(), 300)
-                    );
+        // Only a file that matches is searched again without its secrets, so that they are neither shown in
+        // part nor guessed from the number of matches.
+        let read = |p: &Path| {
+            let raw = read_text(p).filter(|t| t.lines().any(|l| re.is_match(l)))?;
+            Some(self.redactor.clean_lines(&raw))
+        };
+        // Several threads count the matches in each file. The few that are shown are read again after
+        // that, so the answer is the same each time and nothing large is kept.
+        let found = Mutex::new((vec![], vec![]));
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        self.walk(a)?.threads(threads).build_parallel().run(|| {
+            Box::new(|e| {
+                if self.cancel.is_stopped() {
+                    return WalkState::Quit;
                 }
-            }
-            files += (hits > before) as usize;
+                let Some(e) = e.ok().filter(|e| !self.closed(e.path())) else { return WalkState::Continue };
+                match searchable(&e) {
+                    Some(true) => {
+                        let n = read(e.path()).map_or(0, |t| t.lines().filter(|l| re.is_match(l)).count());
+                        if n > 0 {
+                            found.lock().unwrap().0.push((e.into_path(), n));
+                        }
+                    }
+                    Some(false) => found.lock().unwrap().1.push(self.shown(e.path())),
+                    None => {}
+                }
+                WalkState::Continue
+            })
+        });
+        if self.cancel.is_stopped() {
+            return Err("Stopped by the user.".into());
         }
-        if hits == 0 {
-            return out("No matches.", "no matches");
+        let (mut files, mut large) = found.into_inner().unwrap();
+        files.sort();
+        large.sort();
+        let (mut s, mut hits) = (String::new(), 0);
+        for (path, n) in &files {
+            let room = 200usize.saturating_sub(hits).min(40);
+            hits += n;
+            let Some(text) = (room > 0).then(|| read(path)).flatten() else { continue };
+            for (i, line) in text.lines().enumerate().filter(|(_, l)| re.is_match(l)).take(room) {
+                let part = crate::text::head(line.trim_end(), 300);
+                s += &format!("{}:{}: {part}\n", self.shown(path), i + 1);
+            }
         }
         if s.lines().count() < hits {
             s += &format!("({hits} matches in total; narrow the search to see the rest)\n");
         }
-        out(middle_cut(&s, MAX_OUTPUT), format!("{hits} matches in {files} files"))
+        let left_out = match large.len() {
+            0 => String::new(),
+            _ => format!("(Not searched, because larger than 2 MB: {})", some(&large)),
+        };
+        if hits == 0 {
+            return out(format!("No matches. {left_out}").trim_end(), "no matches");
+        }
+        out(middle_cut(&s, MAX_OUTPUT) + &left_out, format!("{hits} matches in {} files", files.len()))
     }
 
     fn list(&self, a: &Value) -> Result<Out> {
         let mut v: Vec<_> = self
             .walk(a)?
+            .build()
             .flatten()
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
             .map(|e| (e.metadata().ok().and_then(|m| m.modified().ok()), self.shown(e.path())))
@@ -1287,7 +1346,7 @@ impl Tools {
         if text.trim().is_empty() {
             text = "(no output)".into();
         }
-        out(middle_cut(&text, MAX_OUTPUT), summary)
+        out(middle_cut(&self.redactor.clean(&text), MAX_OUTPUT), summary)
     }
 
     fn execute(&self, id: u64, line: &str, how: How, secs: u64) -> Result<shell::Output> {
@@ -1401,7 +1460,7 @@ impl Tools {
         if no_internet(&text) && !done.ok {
             text += "\n(The check runs without internet.)";
         }
-        let text = self.redactor.clean(&middle_cut(&text, 12_000));
+        let text = middle_cut(&self.redactor.clean(&text), 12_000);
         let output = text.clone();
         self.ui.event(Event::ToolEnd { id, title, ok: done.ok, summary, diff: vec![], output, change: None });
         Some(Check { text, hint: self.redactor.clean(&hint), ..done })

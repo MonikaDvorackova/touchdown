@@ -1,5 +1,4 @@
 use crate::skills::Skill;
-use std::fs;
 use std::path::Path;
 
 const RULES: &str = "\
@@ -66,7 +65,7 @@ pub(crate) fn system(p: &Parts) -> String {
     }
     let mut room = 24_000;
     for name in crate::trust::INSTRUCTIONS.iter().filter(|_| p.trusted) {
-        let Ok(text) = fs::read_to_string(p.root.join(name)) else { continue };
+        let Some(text) = crate::safety::text_of(p.root, name) else { continue };
         let part = crate::text::head(text.trim(), room);
         if part.is_empty() || s.contains(part) {
             continue;

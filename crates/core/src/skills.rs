@@ -1,8 +1,8 @@
 //! Skills: folders with a `SKILL.md` that teach the agent a task. Same format as other agents.
 
 use crate::config::Home;
-use crate::plugins;
 use crate::trust::{Trust, project_extras};
+use crate::{plugins, safety};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub const PROJECT_FOLDERS: &[&str] = &[".touchdown/skills", ".agents/skills", ".
 
 impl Skill {
     pub(crate) fn read(folder: &Path) -> Option<Skill> {
-        let text = fs::read_to_string(folder.join("SKILL.md")).ok()?;
+        let text = safety::text_of(folder, "SKILL.md")?;
         let (head, _) = split(&text);
         let mut name = folder.file_name()?.to_string_lossy().into_owned();
         let mut description = String::new();
@@ -58,8 +58,8 @@ impl Skill {
     }
 
     pub fn load(&self, args: &str) -> Result<String, String> {
-        let text =
-            fs::read_to_string(self.folder.join("SKILL.md")).map_err(|e| format!("{}: {e}", self.name))?;
+        let text = safety::text_of(&self.folder, "SKILL.md")
+            .ok_or_else(|| format!("{}: its SKILL.md cannot be read", self.name))?;
         let (_, body) = split(&text);
         let body = body.replace("$ARGUMENTS", args);
         Ok(format!("Skill `{}`. Its files are in {}.\n\n{}", self.name, self.folder.display(), body.trim()))

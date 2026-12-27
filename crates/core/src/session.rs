@@ -5,7 +5,7 @@ use crate::agent::WENT_ON;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use touchdown_models::Message;
@@ -100,10 +100,17 @@ fn path(brain: &Path, id: &str) -> PathBuf {
     brain.join("sessions").join(format!("{id}.jsonl"))
 }
 
+/// The whole file. The last line can be cut off anywhere, also inside a letter.
+fn text(brain: &Path, id: &str) -> std::io::Result<String> {
+    fs::read(path(brain, id)).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 impl Session {
     pub fn create(brain: &Path, system: &str) -> Result<Session> {
         let dir = brain.join("sessions");
-        fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        // Conversations can quote private files, and a project folder may be open to others.
+        crate::config::private_folder(&dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         let (time, mut n) = (now(), 0);
         let (id, file) = loop {
             let id = format!(
@@ -162,7 +169,7 @@ impl Session {
 
     /// The user's requests in a saved conversation, oldest first.
     pub fn points(brain: &Path, id: &str) -> Vec<Point> {
-        fs::read_to_string(path(brain, id)).map(|t| Replay::read(&t).points).unwrap_or_default()
+        text(brain, id).map(|t| Replay::read(&t).points).unwrap_or_default()
     }
 
     /// What the user asked for in this project, in any conversation: the oldest first, each text once.
@@ -183,11 +190,11 @@ impl Session {
         for (_, path) in files {
             let Ok(f) = File::open(path) else { continue };
             let turns: Vec<String> = BufReader::new(f)
-                .lines()
+                .split(b'\n')
                 .map_while(|l| l.ok())
                 // Most of a file is what tools said; that need not be understood.
-                .filter(|l| l.starts_with(r#"{"type":"turn""#))
-                .filter_map(|l| match serde_json::from_str(&l).ok()? {
+                .filter(|l| l.starts_with(br#"{"type":"turn""#))
+                .filter_map(|l| match serde_json::from_slice(&l).ok()? {
                     Line::Turn { text, .. } if text != WENT_ON => Some(text),
                     _ => None,
                 })
@@ -207,8 +214,7 @@ impl Session {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit() || c == '-') {
             return Err(format!("`{id}` is not a session id"));
         }
-        let text =
-            fs::read_to_string(path(brain, id)).map_err(|_| format!("there is no session `{id}` here"))?;
+        let text = text(brain, id).map_err(|_| format!("there is no session `{id}` here"))?;
         let mut r = Replay::read(&text);
         close_open_calls(&mut r.messages);
         Ok((r.system, r.messages))
@@ -221,7 +227,17 @@ impl Session {
     /// Opens a saved session. Returns its original system prompt, so cached prompts stay valid.
     pub fn open(brain: &Path, id: &str) -> Result<(Session, String, Vec<Message>)> {
         let (system, messages) = Self::read(brain, id)?;
-        let file = OpenOptions::new().append(true).open(path(brain, id)).map_err(|e| e.to_string())?;
+        let at = path(brain, id);
+        let mut file = OpenOptions::new().read(true).append(true).open(at).map_err(|e| e.to_string())?;
+        // Ends a line that was cut off. The next one would be lost together with it.
+        let mut last = *b"\n";
+        if file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last != *b"\n" {
+            file.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        // An older version may have left them open to other people on this computer.
+        let _ = crate::config::private_folder(&brain.join("sessions"));
+        #[cfg(unix)]
+        let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
         Ok((Session { id: id.into(), file: Some(file) }, system, messages))
     }
 
@@ -233,8 +249,9 @@ impl Session {
             .flatten()
             .filter_map(|e| {
                 let id = e.file_name().to_str()?.strip_suffix(".jsonl")?.to_string();
-                let text = fs::read_to_string(e.path()).ok()?;
-                let title = text.lines().take(6).find_map(|l| match serde_json::from_str(l).ok()? {
+                // The first lines are enough. All conversations together can be hundreds of megabytes.
+                let lines = BufReader::new(File::open(e.path()).ok()?).split(b'\n').take(6).flatten();
+                let title = lines.into_iter().find_map(|l| match serde_json::from_slice(&l).ok()? {
                     Line::Message { message: Message::User { text, .. } } => {
                         Some(crate::text::one_line(&text, 70))
                     }

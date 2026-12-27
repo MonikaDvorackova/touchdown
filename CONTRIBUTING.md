@@ -5,7 +5,7 @@ Thank you for helping. Small, focused pull requests are easiest to review. For a
 ## Your first change
 
 1. Pick a [good first issue](https://github.com/deepvariance/touchdown/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22). Each one says what should happen and when it is done.
-2. Leave a comment, so nobody does the same work twice.
+2. Leave a comment, so nobody does the same work twice. Take at most two at a time, so that others find something too. There are no bounties.
 3. Open the pull request early if you are stuck, and ask there.
 
 While you work, `cargo test -p touchdown-brain` runs only the tests of one part and is much faster than all of them. Everybody whose change is merged is named in the changelog.

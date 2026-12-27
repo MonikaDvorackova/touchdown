@@ -131,7 +131,7 @@ pub fn this_computer(url: &str) -> bool {
     host(url).is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
 }
 
-fn join(base: &str, to: &str) -> String {
+pub(crate) fn join(base: &str, to: &str) -> String {
     if to.contains("://") {
         return to.into();
     }
@@ -303,6 +303,7 @@ pub fn page_text(html: &str, base: &str) -> (String, String) {
     let mut out = String::new();
     let mut link: Option<(String, usize)> = None;
     let mut pre = 0usize;
+    let mut never_closed: Vec<String> = vec![];
     let mut i = 0;
     let line = |out: &mut String, n: usize| {
         while out.ends_with(' ') {
@@ -347,7 +348,13 @@ pub fn page_text(html: &str, base: &str) -> (String, String) {
         let skipped =
             ["script", "style", "noscript", "svg", "nav", "footer", "template", "iframe", "form", "head"];
         if !closing && !tag.ends_with('/') && skipped.contains(&name.as_str()) {
-            i = low[i..].find(&format!("</{name}")).map_or(i, |e| i + e);
+            // One search for a closing tag that is not there is enough, however often the tag opens.
+            if !never_closed.contains(&name) {
+                match low[i..].find(&format!("</{name}")) {
+                    Some(e) => i += e,
+                    None => never_closed.push(name),
+                }
+            }
             continue;
         }
         match name.as_str() {
@@ -440,7 +447,10 @@ pub fn search(
                 .header("accept", "application/json")
                 .header("x-subscription-token", &key)
                 .call(),
-            "searxng" => a.get(format!("{base}/search?q={q}&format=json")).call(),
+            // Takes no key, so it may point elsewhere.
+            "searxng" => {
+                a.get(format!("{base}/search?q={q}&format=json")).config().max_redirects(5).build().call()
+            }
             "tavily" => a
                 .post(&base)
                 .header("content-type", "application/json")
@@ -543,6 +553,10 @@ mod tests {
         for bad in ["<", "<a href=", "&", "&#99999999;", "<p", "é<b>é</b", "<script>", "<pre>&amp"] {
             page_text(bad, "https://e.com");
         }
+        // A large page full of tags that never close is read in one go. It took half a minute before.
+        let start = std::time::Instant::now();
+        assert_eq!(page_text(&"<script>".repeat(200_000), "https://e.com").1, "");
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert_eq!(join("https://e.com", "x"), "https://e.com/x");
         assert_eq!(join("https://e.com/a/b?q=/z", "x"), "https://e.com/a/x");
         assert_eq!(join("https://e.com/a", "//f.com/y"), "https://f.com/y");

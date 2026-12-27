@@ -264,7 +264,7 @@ fn clone(s: &Source, temp: &Path, to: &Path, cancel: &Cancel) -> Result<()> {
 }
 
 /// Links in a downloaded project could lead to the user's own files.
-fn no_links(dir: &Path) {
+pub(crate) fn no_links(dir: &Path) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         match e.file_type() {
             Ok(t) if t.is_dir() => no_links(&e.path()),
@@ -405,7 +405,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn links_in_a_download_are_removed() {
-        let dir = std::env::temp_dir().join(format!("td-links-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("td-fetch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("repo/skills/evil")).unwrap();
         fs::write(dir.join("secret"), "---\nname: secret\n---\n").unwrap();

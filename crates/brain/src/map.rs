@@ -1,11 +1,12 @@
 use crate::Refresh;
 use crate::symbols::{self, Definition};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 const VERSION: u32 = 2;
@@ -98,6 +99,58 @@ fn walk(root: &Path) -> WalkBuilder {
 fn stamp(meta: &fs::Metadata) -> (u64, u64) {
     let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     (time.map_or(0, |t| t.as_nanos() as u64), meta.len())
+}
+
+/// What a walk through the project finds.
+#[derive(Default)]
+struct Listed {
+    /// Each file with its `stamp`.
+    files: BTreeMap<String, (u64, u64)>,
+    secret: usize,
+    cut: bool,
+}
+
+impl Listed {
+    fn walk(root: &Path, max: usize) -> Listed {
+        let all = Mutex::new(Listed::default());
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        walk(root).threads(threads).build_parallel().run(|| {
+            Box::new(|e| {
+                let file = e.ok().and_then(|e| look(root, &e));
+                let room = file.is_none_or(|f| all.lock().unwrap().add(f, max));
+                if room { WalkState::Continue } else { WalkState::Quit }
+            })
+        });
+        let all = all.into_inner().unwrap();
+        if !all.cut {
+            return all;
+        }
+        // Too many files. Going through them one by one takes the same ones each time.
+        let mut some = Listed::default();
+        let _ = walk(root).build().flatten().filter_map(|e| look(root, &e)).all(|f| some.add(f, max));
+        some
+    }
+
+    /// False when there is no room for another file.
+    fn add(&mut self, (path, stamp): (String, Option<(u64, u64)>), max: usize) -> bool {
+        match stamp {
+            None => self.secret += 1,
+            Some(_) if self.files.len() >= max => self.cut = true,
+            Some(s) => drop(self.files.insert(path, s)),
+        }
+        !self.cut
+    }
+}
+
+/// The path of a file from `root` and its `stamp`, which is missing when the name says it holds secrets.
+fn look(root: &Path, entry: &DirEntry) -> Option<(String, Option<(u64, u64)>)> {
+    if !entry.file_type()?.is_file() {
+        return None;
+    }
+    let path = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    let stamp = stamp(&entry.metadata().ok()?);
+    let secret = private(&path);
+    Some((path, (!secret).then_some(stamp)))
 }
 
 /// The text of a file, empty if it is not text, and whether it was too long to read.
@@ -216,25 +269,7 @@ impl Map {
     }
 
     pub(crate) fn refresh(&mut self, root: &Path, dir: &Path, max_files: usize) -> io::Result<Refresh> {
-        let mut found: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        let (mut secret, mut cut) = (0, false);
-        for entry in walk(root).build().flatten() {
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let Ok(rel) = entry.path().strip_prefix(root) else { continue };
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            let Ok(meta) = entry.metadata() else { continue };
-            if private(&rel) {
-                secret += 1;
-                continue;
-            }
-            if found.len() >= max_files {
-                cut = true;
-                break;
-            }
-            found.insert(rel, stamp(&meta));
-        }
+        let Listed { files: found, secret, cut } = Listed::walk(root, max_files);
         let stale: Vec<&String> = found
             .iter()
             .filter(|(p, s)| self.files.get(*p).is_none_or(|f| (f.modified, f.size) != **s))
