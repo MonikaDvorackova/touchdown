@@ -224,7 +224,8 @@ fn passed(text: &str) -> Option<u32> {
 fn phpunit_passed(text: &str) -> Option<u32> {
     static SUMMARY: OnceLock<Regex> = OnceLock::new();
     let re = SUMMARY.get_or_init(|| {
-        Regex::new(r"(?m)^Tests: (\d+), Assertions: \d+([^\r\n]*)|^OK \((\d+) tests?, \d+ assertions?\)").unwrap()
+        Regex::new(r"(?m)^Tests: (\d+), Assertions: \d+([^\r\n]*)|^OK \((\d+) tests?, \d+ assertions?\)")
+            .unwrap()
     });
     let c = re.captures(text)?;
     if let Some(ok) = c.get(3) {
@@ -448,8 +449,18 @@ mod tests {
                 vec!["src/a.test.ts > login > sends mail"],
             ),
             ("node", "not ok 2 - adds\n# pass 3\n# fail 1\n", Some(3), vec!["adds"]),
-            ("rspec", "rspec ./spec/cart_spec.rb:12 # Cart adds an item\n\n5 examples, 1 failure, 1 pending\n", Some(3), vec!["Cart adds an item"]),
-            ("phpunit", "1) CartTest::testAddsAnItem\nFailed asserting that 1 matches expected 2.\n\nTests: 5, Assertions: 7, Failures: 1.\n", Some(4), vec!["CartTest::testAddsAnItem"]),
+            (
+                "rspec",
+                "rspec ./spec/cart_spec.rb:12 # Cart adds an item\n\n5 examples, 1 failure, 1 pending\n",
+                Some(3),
+                vec!["Cart adds an item"],
+            ),
+            (
+                "phpunit",
+                "1) CartTest::testAddsAnItem\nFailed asserting that 1 matches expected 2.\n\nTests: 5, Assertions: 7, Failures: 1.\n",
+                Some(4),
+                vec!["CartTest::testAddsAnItem"],
+            ),
             ("phpunit ok", "OK (5 tests, 7 assertions)\n", Some(5), vec![]),
             ("other", "BUILD FAILED\nmake: *** [test] Error 1\n", None, vec![]),
         ] {
