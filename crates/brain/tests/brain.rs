@@ -215,6 +215,19 @@ fn notes_carry_a_date_and_the_brief_counts_what_it_drops() {
 }
 
 #[test]
+fn detects_dart() {
+    let t = temp("dart");
+    let p = t.join("p");
+    fs::write(p.join("pubspec.yaml"), "name: example\n").unwrap();
+    assert_eq!(check_command(&p), None);
+    fs::create_dir_all(p.join("test")).unwrap();
+    fs::write(p.join("test/example_test.dart"), "").unwrap();
+    assert_eq!(check_command(&p).as_deref(), Some("dart test"));
+    fs::write(p.join("pubspec.yaml"), "dependencies:\n  flutter:\n    sdk: flutter\n").unwrap();
+    assert_eq!(check_command(&p).as_deref(), Some("flutter test"));
+}
+
+#[test]
 fn detects_more_test_tools() {
     let t = temp("tools");
     // Each case: files that are not enough, then the one that is.
