@@ -194,7 +194,7 @@ fn start(raw: Vec<String>) -> Res {
                 home.path("undo").join(touchdown_core::trust::fingerprint_text(&root.to_string_lossy()));
             let c = touchdown_core::checkpoint::Checkpoints::open(&root, &folder).ok_or("Undo needs git.")?;
             let (title, files) = c.undo()?;
-            println!("Undid \"{}\": {}", clean(&title), files.join(", "));
+            println!("Undid \"{}\": {}", clean(&title), clean(&files.join(", ")));
             println!("{}", dim("Files that git ignores are not covered."));
             ok()
         }

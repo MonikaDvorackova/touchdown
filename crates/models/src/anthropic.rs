@@ -81,7 +81,10 @@ pub(crate) struct Stream {
 }
 
 fn append(block: &mut Value, field: &str, more: &str) {
-    block[field] = json!(format!("{}{more}", block[field].as_str().unwrap_or("")));
+    match &mut block[field] {
+        Value::String(s) => s.push_str(more),
+        other => *other = more.into(),
+    }
 }
 
 impl Parser for Stream {

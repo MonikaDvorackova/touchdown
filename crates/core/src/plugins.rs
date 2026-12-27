@@ -136,7 +136,15 @@ impl Plugin {
             write.push(root.to_path_buf());
         }
         let protect = [".git", ".brain", ".mcp.json", ".touchdown"].iter().map(|f| root.join(f)).collect();
-        let limits = Limits { write, protect, hide: vec![], read_only_these: Some(read), network: p.network };
+        // Conversations are not the project's files. Without a yes for the project, all of it is closed,
+        // also when it lies outside the home folder.
+        let around = |p: &Path| p.starts_with(root);
+        let hide = match read.len() > 1 {
+            true => vec![root.join(".brain/sessions")],
+            false if around(&self.folder) || around(&crate::config::user_home()) => vec![],
+            false => vec![root.to_path_buf()],
+        };
+        let limits = Limits { write, protect, hide, read_only_these: Some(read), network: p.network };
         let argv: Vec<String> = self
             .command
             .iter()
@@ -240,19 +248,25 @@ pub fn add(home: &Home, source: &str, accept: impl FnOnce(&Plugin) -> bool) -> R
             if !o.status.success() {
                 return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
             }
-            let _ = fs::remove_dir_all(new.join(".git"));
         }
-        let p = Plugin::read(&new)?;
-        if !accept(&p) {
-            return Err("not installed".into());
-        }
-        let to = base.join(&p.name);
-        let _ = fs::remove_dir_all(&to);
-        fs::rename(&new, &to).map_err(|e| e.to_string())?;
-        self::accept(home, &p.name)
+        install(home, &new, accept)
     })();
     let _ = fs::remove_dir_all(&new);
     done
+}
+
+/// Puts a downloaded plugin in its place, once the user has accepted it.
+fn install(home: &Home, new: &Path, accept: impl FnOnce(&Plugin) -> bool) -> Result<Plugin> {
+    let _ = fs::remove_dir_all(new.join(".git"));
+    crate::fetch::no_links(new);
+    let p = Plugin::read(new)?;
+    if !accept(&p) {
+        return Err("not installed".into());
+    }
+    let to = folder(home).join(&p.name);
+    let _ = fs::remove_dir_all(&to);
+    fs::rename(new, &to).map_err(|e| e.to_string())?;
+    self::accept(home, &p.name)
 }
 
 pub fn accept(home: &Home, name: &str) -> Result<Plugin> {
@@ -269,4 +283,26 @@ pub fn remove(home: &Home, name: &str) -> Result<()> {
     }
     Trust(home).set(&trust_name(name), None)?;
     fs::remove_dir_all(folder(home).join(name)).map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_plugin_brings_no_links() {
+        let d = std::env::temp_dir().join(format!("td-plugin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (home, new) = (Home(d.join("home")), d.join("new"));
+        fs::create_dir_all(folder(&home)).unwrap();
+        fs::create_dir_all(new.join("data")).unwrap();
+        fs::write(new.join("plugin.toml"), "name = 'x'\n").unwrap();
+        fs::write(new.join("data/own.txt"), "x").unwrap();
+        fs::write(d.join("mine.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("mine.txt"), new.join("data/link.txt")).unwrap();
+        let p = install(&home, &new, |_| true).unwrap();
+        assert!(p.folder.join("data/own.txt").exists() && !p.folder.join("data/link.txt").exists());
+        assert!(d.join("mine.txt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

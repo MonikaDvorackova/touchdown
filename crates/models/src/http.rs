@@ -229,16 +229,30 @@ impl Error {
     }
 }
 
+/// Does not follow redirects by itself: ureq would hand key headers such as `x-api-key` to the new place.
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .timeout_connect(Some(Duration::from_secs(20)))
             .user_agent(concat!("touchdown/", env!("CARGO_PKG_VERSION")))
             .build()
             .into()
     })
+}
+
+/// Whether `url` is on the server and under the path of `base`. `https://a.com.b.net` is not `https://a.com`.
+fn is_under(url: &str, base: &str) -> bool {
+    url.strip_prefix(base.trim_end_matches('/')).is_some_and(|r| r.is_empty() || r.starts_with(['/', '?']))
+}
+
+fn moved(status: u16, to: &str) -> Error {
+    let to = if to.is_empty() { "another address" } else { to };
+    let e = Error::new(ErrorKind::Invalid, format!("the server points to {to}, and keys are not sent on"));
+    Error { status, ..e }
 }
 
 fn net(e: ureq::Error) -> Error {
@@ -269,6 +283,11 @@ pub(crate) fn stream(url: String, headers: Vec<(String, String)>, body: String) 
         };
         let status = resp.status().as_u16();
         let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+        if (300..400).contains(&status) {
+            let to = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+            let _ = tx.send(Line::Failed(moved(status, to)));
+            return;
+        }
         let mut reader = BufReader::new(resp.into_body().into_reader());
         if status >= 400 {
             let mut text = String::new();
@@ -278,12 +297,13 @@ pub(crate) fn stream(url: String, headers: Vec<(String, String)>, body: String) 
             let _ = tx.send(Line::Failed(e));
             return;
         }
-        let mut line = String::new();
+        let mut line = vec![];
         loop {
             line.clear();
-            let msg = match reader.read_line(&mut line) {
+            let msg = match reader.read_until(b'\n', &mut line) {
                 Ok(0) => Line::End,
-                Ok(_) => match line.trim_end().strip_prefix("data:") {
+                // One broken letter must not cost an answer that is already paid for.
+                Ok(_) => match String::from_utf8_lossy(&line).trim_end().strip_prefix("data:") {
                     Some(d) => Line::Data(d.trim_start().to_string()),
                     None => Line::Other,
                 },
@@ -305,6 +325,13 @@ pub(crate) enum Body {
     Raw(String, Vec<u8>),
 }
 
+enum Step {
+    /// Content type and bytes.
+    Done(String, Vec<u8>),
+    /// Status and new address.
+    Moved(u16, String),
+}
+
 impl Provider {
     /// One plain request. Returns the content type and the bytes.
     pub(crate) fn call(
@@ -314,22 +341,34 @@ impl Provider {
         extra: &[(&str, &str)],
         body: Body,
     ) -> Result<(String, Vec<u8>), Error> {
-        let url = if path.starts_with("http") { path.to_string() } else { self.url(path) };
+        let full = path.starts_with("https://") || path.starts_with("http://");
+        let mut url = if full { path.to_string() } else { self.url(path) };
+        // A file may live somewhere else. Each step decides anew whether the key goes along.
+        for _ in 0..6 {
+            match self.call_once(method, &url, extra, &body)? {
+                Step::Done(ty, bytes) => return Ok((ty, bytes)),
+                Step::Moved(_, to) if method == "GET" && !to.is_empty() => url = crate::web::join(&url, &to),
+                Step::Moved(status, to) => return Err(moved(status, &to)),
+            }
+        }
+        Err(Error::new(ErrorKind::Invalid, "the server keeps pointing somewhere else"))
+    }
+
+    fn call_once(&self, method: &str, url: &str, extra: &[(&str, &str)], body: &Body) -> Result<Step, Error> {
         // The key only ever goes to the provider's own server.
-        let headers =
-            if url.starts_with(self.base_url.trim_end_matches('/')) { self.headers() } else { vec![] };
+        let headers = if is_under(url, &self.base_url) { self.headers() } else { vec![] };
         let all = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(extra.iter().copied());
         let limit = Some(Duration::from_secs(660));
         let sent = match method {
             "GET" | "DELETE" => {
-                let mut r = if method == "GET" { agent().get(&url) } else { agent().delete(&url) };
+                let mut r = if method == "GET" { agent().get(url) } else { agent().delete(url) };
                 for (k, v) in all {
                     r = r.header(k, v);
                 }
                 r.config().timeout_global(limit).build().call()
             }
             _ => {
-                let mut r = agent().post(&url);
+                let mut r = agent().post(url);
                 for (k, v) in all {
                     r = r.header(k, v);
                 }
@@ -339,13 +378,17 @@ impl Provider {
                     Body::Json(v) => {
                         r.header("content-type", "application/json").send(v.to_string().as_bytes())
                     }
-                    Body::Raw(ty, bytes) => r.header("content-type", &ty).send(&bytes[..]),
+                    Body::Raw(ty, bytes) => r.header("content-type", ty).send(&bytes[..]),
                 }
             }
         };
         let resp = sent.map_err(net)?;
         let status = resp.status().as_u16();
-        let ty = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let head = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let (ty, to) = (head("content-type"), head("location"));
+        if (300..400).contains(&status) {
+            return Ok(Step::Moved(status, to));
+        }
         let mut bytes = Vec::new();
         resp.into_body()
             .into_reader()
@@ -355,12 +398,74 @@ impl Provider {
         if status >= 400 {
             return Err(Error::from_response(status, &String::from_utf8_lossy(&bytes)).cleaned(self));
         }
-        Ok((ty, bytes))
+        Ok(Step::Done(ty, bytes))
     }
 
     pub(crate) fn json(&self, method: &str, path: &str, body: Body) -> Result<Value, Error> {
         let (_, bytes) = self.call(method, path, &[], body)?;
         serde_json::from_slice(&bytes)
             .map_err(|_| Error::new(ErrorKind::Network, "the server sent an unreadable answer"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Secret, Wire};
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    /// A server that gives everyone the same answer and remembers what it was sent.
+    fn site(answer: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, seen) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let (mut head, mut line) = (String::new(), String::new());
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    head += &std::mem::take(&mut line);
+                }
+                log.lock().unwrap().push(head.to_lowercase());
+                let _ = c.write_all(answer.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_redirect_does_not_carry_the_key_away() {
+        let (other, got) = site("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".into());
+        let (own, first) = site(format!(
+            "HTTP/1.1 302 Found\r\nlocation: {other}/file\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ));
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            let key = Some(Secret::new("test-key-123456"));
+            let p = Provider { id: "x".into(), wire, base_url: own.clone(), key };
+            // A file is fetched from its new place, without the key.
+            assert_eq!(p.call("GET", "files/1", &[], Body::None).unwrap().1, b"{}");
+            // Anything that sends work stops there.
+            let e = p.call("POST", "messages", &[], Body::Json(Value::Null)).unwrap_err();
+            assert!(e.message.contains(&other) && !e.can_retry(), "{e}");
+            let rx = stream(format!("{own}/messages"), p.headers(), "{}".into());
+            assert!(matches!(rx.recv().unwrap(), Line::Failed(e) if e.status == 302));
+        }
+        assert!(first.lock().unwrap().iter().all(|h| h.contains("test-key-123456")));
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|h| !h.contains("test-key")), "{got:?}");
+    }
+
+    #[test]
+    fn a_longer_host_name_is_another_server() {
+        for good in ["https://a.com/v1", "https://a.com/v1/x", "https://a.com/v1?x"] {
+            assert!(is_under(good, "https://a.com/v1/"), "{good}");
+        }
+        for bad in
+            ["https://a.com.b.net/x", "https://a.community/x", "https://a.com@b.net/", "http://a.com/x"]
+        {
+            assert!(!is_under(bad, "https://a.com"), "{bad}");
+        }
     }
 }

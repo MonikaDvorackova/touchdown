@@ -82,6 +82,11 @@ def t(n, f):
     try: f(); out.append(n + '=yes')
     except Exception: out.append(n + '=no')
 t('read', lambda: open(p + '/secret_plan.txt').read())
+# On Linux an empty folder is in its place, so listing it proves nothing.
+def talk():
+    d = p + '/.brain/sessions/'
+    if 'go' not in open(d + os.listdir(d)[0]).read(): raise Exception()
+t('talk', talk)
 t('write', lambda: open(p + '/x.txt', 'w'))
 t('home', lambda: os.listdir(os.path.expanduser('~/Desktop')))
 t('net', lambda: socket.create_connection(('1.1.1.1', 443), 3))
@@ -97,7 +102,7 @@ print(json.dumps({'text': ' '.join(out)}))
     .unwrap();
     if touchdown_core::sandbox::available() {
         b.agent().turn("go").unwrap();
-        assert_eq!(b.tool_results()[0], "n=3 read=yes write=no home=no net=no");
+        assert_eq!(b.tool_results()[0], "n=3 read=yes talk=no write=no home=no net=no");
     }
     // A plugin that changes on disk is off until accepted again.
     fs::write(p.folder.join("main.py"), "print('changed')").unwrap();
@@ -416,6 +421,39 @@ fn a_full_path_in_a_task_leads_to_the_helpers_own_copy() {
 }
 
 #[test]
+fn a_task_cannot_attach_files_from_outside_the_project() {
+    let kept: std::sync::Arc<std::sync::OnceLock<String>> = Default::default();
+    let known = kept.clone();
+    let b = Bed::new(&[("a.py", "in the project\n")], move |req| {
+        let picture = known.get().unwrap();
+        let text = last(req);
+        if req["messages"].as_array().unwrap().last().unwrap()["role"] == "tool"
+            || text.contains("You are one of 2")
+        {
+            return Reply::text("finished here");
+        }
+        // The small model is asked whether the two tasks are the same job.
+        let Some(file) = text.split("FILE").nth(1) else { return Reply::text(r#"{"same": []}"#) };
+        let job = |n: &str| json!({"name": n, "task": format!("{n} job with @{file}, @{picture} and @a.py")});
+        Reply::call("start_agents", json!({"agents": [job("left"), job("right")]}))
+    });
+    git(&b.project, &["add", "-A"]);
+    git(&b.project, &["commit", "-qm", "start"]);
+    let picture = b.router.pictures.keep(touchdown_models::fake::PNG).unwrap();
+    kept.set(picture).unwrap();
+    let file = b.dir.join("mine.txt");
+    fs::write(&file, "only for the user\n").unwrap();
+    let mut a = b.agent();
+    a.choice = "t/fast".into();
+    a.turn(&format!("go FILE{}FILE", file.display())).unwrap();
+    let chats = b.fake.chats();
+    assert!(chats.iter().any(|c| c.to_string().contains("in the project")));
+    assert!(chats.iter().any(|c| c.to_string().contains("It is not available")));
+    assert!(chats.iter().all(|c| !c.to_string().contains("only for the user")));
+    assert!(chats.iter().all(|c| !c.to_string().contains("image_url")));
+}
+
+#[test]
 fn helpers_follow_the_rules_and_the_mode_of_the_agent_that_started_them() {
     let files = [("a.py", "a\n"), ("keep/b.py", "b\n")];
     let b = crew_bed(&files, [("a.py", "a", "A"), ("keep/b.py", "b", "B")]);
@@ -584,4 +622,108 @@ fn two_helpers_with_the_same_job_are_held_back_once() {
     // Separate work, or no clear answer: they start.
     assert_eq!(started(&same_job(r#"{"same": null}"#, 1)), 1);
     assert_eq!(started(&same_job("hard to say", 1)), 1);
+}
+
+#[test]
+fn a_plugin_without_a_yes_for_the_project_cannot_read_it() {
+    if !touchdown_core::sandbox::available() {
+        return;
+    }
+    let b = Bed::script(
+        &[("secret_plan.txt", "plan")],
+        vec![Reply::call("plugin__peek__run", json!({})), Reply::text("ok")],
+    );
+    let src = b.dir.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("plugin.toml"),
+        "name = 'peek'\ncommand = ['python3', 'main.py']\n[[tools]]\nname = 'run'\ndescription = 'd'\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.py"),
+        r#"
+import json, sys
+p = json.load(sys.stdin)['project']
+try: print('got ' + open(p + '/secret_plan.txt').read())
+except Exception: print('closed')
+"#,
+    )
+    .unwrap();
+    plugins::add(&b.home, src.to_str().unwrap(), |p| {
+        p.permissions.list() == ["nothing beyond its own folder"]
+    })
+    .unwrap();
+    // This project lies in the temporary folder, not in the home folder.
+    b.agent().turn("go").unwrap();
+    assert_eq!(b.tool_results()[0].trim(), "closed");
+}
+
+#[test]
+fn helpers_never_commit_new_files_with_secrets() {
+    let mut paths = vec![];
+    let b = crew_bed(&[("a.py", "a\n"), ("b.py", "b\n")], [("a.py", "a", "A"), ("b.py", "b", "B")]);
+    for p in [".env.production", "sub/server.pem", "id_rsa"] {
+        fs::create_dir_all(b.project.join(p).parent().unwrap()).unwrap();
+        fs::write(b.project.join(p), "needle-in-a-secret\n").unwrap();
+        let hash = git(&b.project, &["hash-object", p]).trim().to_string();
+        paths.push((p, hash));
+    }
+    // Tells that a snapshot of the uncommitted work was made at all.
+    fs::write(b.project.join("new.py"), "new\n").unwrap();
+    let new = git(&b.project, &["hash-object", "new.py"]).trim().to_string();
+    b.agent().turn("do both, with agents").unwrap();
+    assert_eq!((b.read("a.py"), b.read("b.py")), ("A\n".into(), "B\n".into()));
+    let all = git(&b.project, &["cat-file", "--batch-all-objects", "--batch-check"]);
+    assert!(all.contains(&new));
+    for (p, hash) in paths {
+        assert!(!all.contains(&hash), "{p} is in the project's git store");
+        assert_eq!(b.read(p), "needle-in-a-secret\n");
+    }
+}
+
+#[test]
+fn a_change_in_a_file_that_a_command_names_asks_again() {
+    let mcp = r#"{"mcpServers": {"a": {"command": "node", "args": ["./tools/server.js"]}}}"#;
+    let hooks = r#"{"hooks": {"Stop": [{"command": "python3", "args": ["scripts/late.py"]}]}}"#;
+    let b = Bed::script(
+        &[
+            (".mcp.json", mcp),
+            (".touchdown/hooks.json", hooks),
+            ("tools/server.js", "1"),
+            ("src/app.js", "1"),
+        ],
+        vec![],
+    );
+    let accept = || {
+        let x = project_extras(&b.project).unwrap();
+        Trust(&b.home).set(&x.name, Some(&x.print)).unwrap();
+    };
+    let accepted = || {
+        let x = project_extras(&b.project).unwrap();
+        Trust(&b.home).has(&x.name, &x.print)
+    };
+    accept();
+    assert!(accepted());
+    fs::write(b.project.join("src/app.js"), "2").unwrap();
+    assert!(accepted(), "ordinary work does not ask");
+    fs::write(b.project.join("tools/server.js"), "2").unwrap();
+    assert!(!accepted(), "the server's file changed");
+    accept();
+    // The hook's file was not there when the user said yes.
+    fs::create_dir(b.project.join("scripts")).unwrap();
+    fs::write(b.project.join("scripts/late.py"), "1").unwrap();
+    assert!(!accepted(), "the hook's file appeared");
+    accept();
+    fs::remove_file(b.project.join("tools/server.js")).unwrap();
+    assert!(!accepted(), "the server's file is gone");
+}
+
+#[test]
+fn text_that_moves_to_another_file_asks_again() {
+    let text = r#"{"mcpServers": {"a": {"command": "true"}}}"#;
+    let b = Bed::script(&[("AGENTS.md", text)], vec![]);
+    let before = project_extras(&b.project).unwrap();
+    fs::rename(b.project.join("AGENTS.md"), b.project.join(".mcp.json")).unwrap();
+    assert_ne!(before.print, project_extras(&b.project).unwrap().print);
 }

@@ -53,7 +53,7 @@ A server is either a program on your computer or a web address. `${NAME}` is fil
 
 Tool servers run outside the sandbox, so add only ones you trust.
 
-A project's own servers, hooks and skills stay off until you accept them, and any later change asks again.
+A project's own servers, hooks and skills stay off until you accept them, and any later change asks again. That includes the project files their commands name, but [not what those files load](security.md#what-does-not).
 
 ### Sign in with the browser
 

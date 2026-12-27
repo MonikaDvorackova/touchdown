@@ -4,7 +4,7 @@ use serde_json::json;
 use std::fs;
 use std::sync::atomic::Ordering;
 use touchdown_core::agent::{breakdown, side_question};
-use touchdown_core::{Agent, Answer, Event, Mode, Outcome, session::Session};
+use touchdown_core::{Agent, Answer, Event, Home, Mode, Outcome, session::Session};
 use touchdown_models::fake::Answer as Reply;
 use touchdown_models::{Cancel, Message};
 
@@ -1625,4 +1625,210 @@ fn the_question_about_the_same_job_comes_again_in_the_next_request() {
     a.turn("two").unwrap();
     let asked = b.chats().iter().filter(|c| c["messages"].to_string().contains("Pairs to compare")).count();
     assert_eq!(asked, 2);
+}
+
+#[test]
+fn a_part_of_a_secret_is_hidden_too() {
+    let body = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    let pem = format!("-----BEGIN PRIVATE KEY-----\n{body}\n{body}\n-----END PRIVATE KEY-----\nlast line\n");
+    // Where a line is cut in search results and in a read file.
+    let (near, far) = ("n".repeat(290), "f".repeat(1990));
+    let b = Bed::script(
+        &[
+            (".env", "STRIPE_KEY=live_abcdef123456 # the real one\n"),
+            ("key.txt", &pem),
+            ("near.txt", &format!("{near} live_abcdef123456\n")),
+            ("far.txt", &format!("{far} live_abcdef123456\n")),
+        ],
+        vec![
+            Reply::call("read_file", json!({"path": "key.txt", "offset": 2, "limit": 1})),
+            Reply::call("read_file", json!({"path": "key.txt", "offset": 5})),
+            Reply::call("search", json!({"pattern": "abcdefgh", "path": "key.txt"})),
+            Reply::call("search", json!({"pattern": "nnn"})),
+            Reply::call("read_file", json!({"path": "far.txt"})),
+            // The cut in a long output falls into the secret.
+            Reply::call(
+                "shell",
+                json!({"command": "python3 -c \"print('s'*9990 + ' live_abcdef' + '123456 ' + 'e'*60000)\""}),
+            ),
+            Reply::text("ok"),
+        ],
+    );
+    b.agent().turn("go").unwrap();
+    let r = b.tool_results();
+    assert!(r[1].contains("5\tlast line"), "line numbers stay: {}", r[1]);
+    assert_eq!(r[2], "No matches.");
+    assert!(r[3].contains("near.txt:1") && r[4].contains("1\tfff"));
+    for (i, t) in r.iter().enumerate() {
+        let found = ["live_", "abcdef", "123456"].iter().any(|s| t.contains(s));
+        assert!(!found, "result {i} holds a part of a secret");
+    }
+}
+
+#[test]
+fn the_folders_with_keys_stay_closed_for_every_tool() {
+    use std::os::unix::fs::symlink;
+    let dir = |b: &Bed| b.dir.canonicalize().unwrap();
+    let b = Bed::new(&[("a.txt", "x")], {
+        let mut n = 0;
+        move |req| {
+            n += 1;
+            let text = req["messages"].to_string();
+            let at = text.split("ROOT").nth(1).unwrap_or("").to_string();
+            match n {
+                1 => Reply::call("search", json!({"pattern": "needle", "path": at})),
+                2 => Reply::text(r#"{"allow": true, "reason": "asked for"}"#),
+                _ => Reply::text("ok"),
+            }
+        }
+    });
+    let keys = dir(&b).join(".aws");
+    fs::create_dir(&keys).unwrap();
+    fs::write(keys.join("credentials"), "needle in the keys\n").unwrap();
+    fs::write(b.dir.join("plain.txt"), "needle in a file\n").unwrap();
+    // Links in a project do not lead there either.
+    symlink(keys.join("credentials"), b.project.join("AGENTS.md")).unwrap();
+    fs::create_dir_all(b.project.join(".claude/skills/x")).unwrap();
+    symlink(keys.join("credentials"), b.project.join(".claude/skills/x/SKILL.md")).unwrap();
+    let x = touchdown_core::trust::project_extras(&b.project).unwrap();
+    touchdown_core::trust::Trust(&b.home).set(&x.name, Some(&x.print)).unwrap();
+    let mut a = b.agent();
+    assert!(a.tools.skills().is_empty());
+    let shown = keys.join("credentials").display().to_string();
+    a.turn(&format!("look in ROOT{}ROOT and @{shown}", dir(&b).display())).unwrap();
+    assert!(b.tool_results()[0].contains("needle in a file"), "{:?}", b.tool_results());
+    for c in b.fake.chats() {
+        assert!(!c.to_string().contains("in the keys"), "{c}");
+    }
+}
+
+#[test]
+fn files_that_start_programs_are_known_in_any_spelling() {
+    let write = |p: &str| Reply::call("write_file", json!({"path": p, "content": "x"}));
+    let b = Bed::script(
+        &[("a.txt", "x")],
+        vec![
+            write(".MCP.json"),
+            write(".Touchdown/hooks.json"),
+            write(".GIT/hooks/pre-commit"),
+            write("sub/.git/hooks/pre-commit"),
+            write(".Brain/rules.toml"),
+            Reply::text("ok"),
+        ],
+    );
+    b.agent().turn("go").unwrap();
+    let r = b.tool_results();
+    assert_eq!(b.ui.asked.lock().unwrap().len(), 2, "{r:?}");
+    assert!(r[..2].iter().all(|t| t.contains("said no")), "{r:?}");
+    assert!(r[2..].iter().all(|t| t.contains("is managed by")), "{r:?}");
+}
+
+#[test]
+fn a_pipe_does_not_hold_up_the_work() {
+    let b = Bed::script(
+        &[("a.txt", "x")],
+        vec![Reply::call("read_file", json!({"path": "pipe"})), Reply::text("ok")],
+    );
+    let made = std::process::Command::new("mkfifo").arg(b.project.join("pipe")).status().unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        b.agent().turn("go").unwrap();
+        let _ = tx.send(b.tool_results().remove(0));
+    });
+    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it waits for the pipe");
+    assert!(r.contains("neither a file nor a folder"), "{r}");
+}
+
+#[test]
+fn conversations_are_closed_to_other_people_on_this_computer() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bed::script(&[("a.txt", "x")], vec![Reply::text("ok")]);
+    let dir = b.project.join(".brain/sessions");
+    let mode = || fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    b.agent().turn("hi").unwrap();
+    assert_eq!(mode(), 0o700);
+    // An older version left the folder open.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = b.agent();
+    a.turn("hi").unwrap();
+    assert_eq!(mode(), 0o700);
+    // The same for a conversation from then that goes on now.
+    let file = dir.join(format!("{}.jsonl", a.session_id()));
+    let private = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(private(&file), 0o600);
+    let resume = Some(a.session_id().to_string());
+    drop(a);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    b.agent_with(|o| o.resume = resume).turn("more").unwrap();
+    assert_eq!((mode(), private(&file)), (0o700, 0o600));
+    let mut asked = Session::asked(&b.project.join(".brain"));
+    asked.sort();
+    assert_eq!(asked, ["hi", "more"]);
+}
+
+#[test]
+fn private_places_are_refused_without_asking_anybody() {
+    let names = ["~/.docker/x", "~/.config/gh/x", "~/.git-credentials", "~/.azure/x", "~/.mozilla/x"];
+    let calls = names.iter().map(|p| Reply::call("read_file", json!({"path": p})));
+    let write = Reply::call("write_file", json!({"path": "~/.docker/td-test", "content": "x"}));
+    let own = Reply::call("read_file", json!({"path": ".docker/x"}));
+    let b = Bed::script(
+        &[(".docker/x", "part of the project")],
+        calls.chain([write, own, Reply::text("ok")]).collect(),
+    );
+    b.agent().turn("go").unwrap();
+    let mut r = b.tool_results();
+    assert!(r.pop().unwrap().contains("part of the project"));
+    let said = || {
+        (
+            b.fake.chats().len(),
+            b.ui.events.lock().unwrap().iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(r.len(), names.len() + 1, "{r:#?} {:#?}", said());
+    assert!(r.iter().all(|t| t.contains("may hold secrets, so it is never opened")), "{r:?}");
+    assert!(b.ui.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_search_counts_what_it_may_show_and_names_no_closed_file() {
+    let large = "needle\n".repeat(400_000);
+    let b = Bed::script(
+        &[
+            (".env", "STRIPE_KEY=live_abcdef123456\n"),
+            ("server.pem", &large),
+            ("notes.log", &large),
+            ("a.txt", "needle live_abcdef123456\nabcdef\n"),
+        ],
+        vec![
+            Reply::call("search", json!({"pattern": "needle"})),
+            Reply::call("search", json!({"pattern": "abcdef"})),
+            Reply::text("ok"),
+        ],
+    );
+    b.agent().turn("go").unwrap();
+    let r = b.tool_results();
+    assert!(r[0].contains("a.txt:1: needle [hidden secret]"), "{}", r[0]);
+    assert!(r[0].contains("notes.log") && !r[0].contains("server.pem"), "{}", r[0]);
+    // The line with the secret does not count as a match.
+    assert!(r[1].starts_with("a.txt:2: abcdef\n") && !r[1].contains("in total"), "{}", r[1]);
+}
+
+#[test]
+fn keys_are_not_lost_when_their_file_has_a_mistake() {
+    let home = Home(std::env::temp_dir().join(format!("td-keys-{}", std::process::id())));
+    let key = |s: &str| touchdown_models::Secret::new(s);
+    home.save_key("a", Some(&key("first"))).unwrap();
+    home.save_key("b", Some(&key("second"))).unwrap();
+    let path = home.path("keys.toml");
+    let broken = fs::read_to_string(&path).unwrap() + "c = \"third\n";
+    fs::write(&path, &broken).unwrap();
+    for change in [Some(key("fourth")), None] {
+        let e = home.save_key("a", change.as_ref()).unwrap_err();
+        assert!(e.contains("nothing was changed") && !e.contains("third"), "{e}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+    fs::remove_dir_all(&home.0).unwrap();
 }

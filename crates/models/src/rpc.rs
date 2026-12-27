@@ -6,6 +6,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+/// The most one answer may hold, as one object or as a stream of events.
+const MAX_BYTES: u64 = 64 << 20;
+
 #[derive(Debug, Default)]
 pub struct Answer {
     pub status: u16,
@@ -100,12 +103,12 @@ pub fn post(
         let wants = r.headers().get_all("www-authenticate").iter().filter_map(|v| v.to_str().ok());
         let wants = wants.collect::<Vec<_>>().join(", ");
         let _ = tx.send(Part::Head(r.status().as_u16(), head("mcp-session-id"), wants));
-        let body = BufReader::new(r.into_body().into_reader());
+        let mut body = BufReader::new(r.into_body().into_reader().take(MAX_BYTES));
         if stream {
             return events(body, &tx);
         }
         let mut text = String::new();
-        let _ = body.take(64 << 20).read_to_string(&mut text);
+        let _ = body.read_to_string(&mut text);
         if let Ok(v) = serde_json::from_str(&text) {
             let _ = tx.send(Part::Message(v));
         }
