@@ -38,6 +38,9 @@ pub fn check_command(root: &Path) -> Option<String> {
     if has("pom.xml") {
         return Some("mvn -q test".into());
     }
+    if has("build.sbt") && has_jvm_tests(root) {
+        return Some("sbt --batch test".into());
+    }
     if make_target(root, "test") {
         return Some("make test".into());
     }
