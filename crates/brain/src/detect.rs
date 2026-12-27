@@ -38,6 +38,9 @@ pub fn check_command(root: &Path) -> Option<String> {
     if has("pom.xml") {
         return Some("mvn -q test".into());
     }
+    if has_zig_test(root) {
+        return Some("zig build test".into());
+    }
     if make_target(root, "test") {
         return Some("make test".into());
     }
@@ -200,6 +203,15 @@ fn files(
         e.file_type().is_some_and(|t| t.is_file()) && fits(&e.file_name().to_string_lossy(), e.path())
     })
     .map(|e| e.into_path())
+}
+
+fn has_zig_test(root: &Path) -> bool {
+    fs::read_to_string(root.join("build.zig")).is_ok_and(|text| {
+        text.lines().any(|line| {
+            let code: String = line.split("//").next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+            code.contains(".step(\"test\",")
+        })
+    })
 }
 
 fn python(root: &Path) -> Option<String> {
